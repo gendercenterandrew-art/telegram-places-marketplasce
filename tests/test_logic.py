@@ -16,17 +16,17 @@ from app.logic import (
 
 
 class CommissionTest(unittest.TestCase):
-    def test_default_five_plus_one_percent(self):
-        self.assertEqual(commission_stars(500), 10)          # 5 + 1% of 500
-        self.assertEqual(split_payment(500), (10, 490))
-        self.assertEqual(commission_stars(1000), 15)         # 5 + 10
-        self.assertEqual(commission_stars(750), 13)          # 5 + 7.5 -> ceil
+    def test_default_fifteen_percent(self):
+        self.assertEqual(commission_stars(500), 75)          # 15% of 500
+        self.assertEqual(split_payment(500), (75, 425))
+        self.assertEqual(commission_stars(1000), 150)
+        self.assertEqual(commission_stars(750), 113)         # 112.5 -> ceil
 
     def test_percent_commission(self):
         self.assertEqual(split_payment(500, fixed=5, percent=10), (55, 445))
 
     def test_never_above_amount(self):
-        self.assertEqual(commission_stars(3), 3)
+        self.assertEqual(commission_stars(3, fixed=5, percent=1), 3)
         self.assertEqual(commission_stars(0), 0)
 
 

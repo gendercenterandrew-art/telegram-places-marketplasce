@@ -4,3 +4,8 @@
 __pycache__/
 *.pyc
 .venv/
+run/
+*.log
+*-export.json
+places_market_bot_qr*.png
+backups/

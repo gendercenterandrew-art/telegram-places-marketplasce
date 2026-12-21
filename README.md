@@ -74,9 +74,13 @@ Stars от продаж в персональном боте падают на �
 - Минимальные цены по странам (цена для покупателя): Украина/Россия 500 ⭐,
   Испания 500 ⭐, Словакия 750 ⭐, Австрия 1000 ⭐. Проверка минимума — при
   создании объявления автором и в админке. Минимумы меняются в админке.
-- Комиссия по умолчанию 5 ⭐ + 1% (настраивается). Для реального запуска
-  рекомендуется 10–15%: при 5 ⭐ + 1% площадка получает около $0,13 с карточки
-  за 500 ⭐, этого не хватит на модерацию, поддержку и продвижение.
+- Комиссия площадки — **15%** с продажи на главном маркетплейсе (автор
+  получает 85%; настраивается в .env/админке). В персональных ботах комиссия
+  не удерживается: Stars там падают владельцу бота.
+- Оплата цифровых карточек — только Telegram Stars (правила Telegram).
+  Оплата картой/криптой за цифровые товары не добавляется: за это бот могут
+  заблокировать. `app/payments.py` — только выключенный интерфейс провайдеров
+  на будущее для физических товаров/реальных услуг.
 
 ## Админ-панель и мастер настройки
 
@@ -147,6 +151,81 @@ python3 -m app.main backup-db copy.db      # копия файла SQLite
 
 То же самое доступно в админке: «Настройки» → «Резервная копия».
 
+## Универсальный мастер первой настройки: «Кто вы?»
+
+Бот безумно универсальный: при первом запуске в терминале (или командой
+`python3 -m app.main setup`) мастер задаёт короткие вопросы по одному,
+с прогрессом «Шаг X из 5», кнопками назад/пропустить:
+
+1. **Кто вы?** 📍 Места/гид · 🍽 Ресторан/кафе · 🏨 Отель/апартаменты ·
+   🧹 Клининг · 🛍 Магазин товаров · 🎓 Курсы/цифровые продукты ·
+   💇 Услуги (салон/мастер) · 🚕 Транспорт/экскурсии · ✍️ Другое.
+2. Страны и порядок в главном меню.
+3. Валюта/оплата (подставляется из шаблона).
+4. Название и логотип.
+5. Подтверждение с предупреждением.
+
+Под каждый тип — готовый шаблон (`app/templates.py`): категории, поля
+карточки, тип оплаты, тексты меню и seed-примеры (попадают на модерацию
+в админку). Ресторан: меню, доставка/самовывоз; отель: номера и даты;
+клининг: услуги, адрес и время; курсы и места — цифровое, только Stars;
+физическое/услуги — крипта/карта через провайдеров.
+
+После утверждения шаблона лишнее **скрывается feature flags**
+(`feature_<раздел>` в настройках), код из репозитория не удаляется.
+Мастер предупреждает: «Остальные разделы будут скрыты. Чтобы вернуть,
+включите их в настройках босса (админка → Настройки → Шаблон и разделы)
+или переустановите бота». Там же шаблон можно сменить, а любой раздел —
+включить обратно тумблером.
+
+## Мастер первой настройки: физические товары или цифровые?
+
+Тип оплаты следует из шаблона выше; старый вопрос мастера «Вы продаёте
+физические товары или реальные услуги?» по-прежнему принимается как
+ответ на первый шаг для совместимости:
+
+- **Нет** (цифровые товары): оплата только **Telegram Stars**, крипта и
+  карта принудительно выключены. По правилам Telegram цифровые товары
+  внутри бота нельзя продавать за другую валюту/крипту — бот могут
+  заблокировать.
+- **Да**: для объявлений с типом «физический товар» или «реальная услуга»
+  можно подключить **Bitcoin/крипту через CryptoBot Crypto Pay**
+  (BTC, USDT, TON). Токен получают в @CryptoBot → Crypto Pay → Create App
+  и прописывают в `.env` как `CRYPTO_PAY_TOKEN` (не в чат, не в git).
+  Счета создаются автоматически, статус проверяется кнопкой «Я оплатил»
+  (polling getInvoices) или вебхуком `POST /webhooks/cryptobot`
+  (подпись HMAC проверяется). **Цифровые карточки мест при этом всё
+  равно оплачиваются только Stars** — тип товара определяет платёжный
+  метод, смешанный каталог не позволяет оплатить цифровое криптой.
+  Интеграция Crypto Pay реализована по документации и пока не проверена
+  вживую без токена владельца.
+
+Выбор сохраняется в настройках и меняется позже в админке → Настройки →
+«Тип товаров и оплата» (с предупреждением).
+
+## Акции, скидки и рефералка
+
+Раздел бота «🎁 Акции» показывает только активные акции; истёкшие
+исчезают сами, история и все начисления видны в админке → «Акции и
+скидки», там же тумблеры, проценты/суммы и даты начала/авто-завершения
+(пустая дата окончания — вручную). Даты — Europe/Kyiv.
+
+- Скидка на покупки: до 1 января −90%, до 1 февраля −50%; в карточке
+  старая цена зачёркнута, бейдж «−90% до 1 января». Порядок: сначала
+  акция, затем промокод, минимум 1 ⭐. По умолчанию скидку финансирует
+  **платформа** (автор получает 85% полной цены, разница — отдельный
+  расход площадки в учёте); в админке можно переключить на автора.
+- Присоединившимся до 1 января: +10% на баланс на 1 января 00:00 (Киев),
+  один раз, снапшот восстанавливается из ledger.
+- Бонусы к доходу автора: 1 янв +50%, 2 +40%, 3 +30%, 4 +20%, 5 +10%,
+  6 +5%, 7 +1% — только на реальный доход от оплаченных покупок.
+- «Приведи друга»: ссылка `t.me/<бот>?start=ref_<код>`. 5 000 ⭐ — после
+  первой **оплаченной** покупки друга (не за регистрацию, защита от
+  фейков), плюс возврат 100% комиссии площадки с покупок друга до
+  1 января и 50% до 1 февраля; кап на пользователя и ручная проверка
+  подозрительных начислений в админке. Бонусы выводятся по обычным
+  правилам (акция: минимум вывода 100 ⭐ до 1 марта).
+
 ## Запуск
 
 Требуется только Python 3.10+; зависимостей нет (стандартная библиотека:
@@ -177,6 +256,19 @@ python3 -m app.main admin
    и разделе «Безопасность»); без него персональные магазины не запустятся.
 4. `MANAGER_BOT_USERNAME` можно не заполнять — возьмётся из `getMe`.
 5. По желанию: `/setcommands` — `start`, `terms`, `paysupport`, `add`.
+6. По желанию: `OWNER_TELEGRAM_ID` (ваш Telegram user id) — при первом
+   `/start` владельца бот создаст фирменный стикерпак Places Market
+   (18 ярких стикеров, включая нейтральные иконки стран 🌻🏔️🏰🌲☀️🌾🌙🌍
+   вместо флагов; если доступен ffmpeg — анимированные video-стикеры
+   WebM, иначе статичные PNG; Pillow/ffmpeg нужны только для генерации,
+   ядро бота остаётся на стандартной библиотеке). До создания пака бот
+   использует эмодзи-интерфейс без стикеров. Custom emoji в кнопках
+   требуют Telegram Premium владельца пака и не выдумываются: без
+   Premium используются обычные эмодзи и стикеры.
+
+Альтернатива `BOT_TOKEN` в Muse: токен хранится в защищённом хранилище
+коннектора, а в `.env` ставится `TELEGRAM_CONNECTOR=custom.telegram-bot`
+(токена в файлах нет; запросы несут короткоживущий surrogate).
 
 ### Отдельный ноутбук / Chromebook
 
@@ -285,7 +377,7 @@ python3 -m unittest discover -s tests -v
 освобождением купона**, настройки и экспорт/импорт, **шифрование токенов
 дочерних ботов (round-trip, подмена, неверный ключ, отсутствие токена в
 экспорте), изоляция каталога персонального магазина и миграция legacy-токенов**
-(23 теста).
+(34 теста, включая эмодзи-интерфейс и коннекторный режим).
 
 ## Что пока заглушка / следующий шаг
 
@@ -316,7 +408,7 @@ Features: country → city → topic/subtopic catalog (Ukraine first), Stars
 invoices (XTR), 30-minute unpaid reservation auto-cancel with a Telegram
 message to the buyer (no advance reminder; expired invoices are rejected at
 `pre_checkout_query`), visit-date ±3-day crowd warning, in-Telegram reviews,
-promo codes/coupons, author balance with commission (default 5 Stars + 1%,
+promo codes/coupons, author balance with 15% platform commission (
 10–15% recommended), withdrawal requests, add-listing dialog with moderation,
 `/terms` and `/paysupport`, personal bots via Telegram Managed Bots
 (`t.me/newbot/...` links, `managed_bot` update, `getManagedBotToken`, child-bot
@@ -335,3 +427,29 @@ Run: `cp .env.example .env`, set `BOT_TOKEN`/`ADMIN_PASSWORD`/
 `TOKEN_ENCRYPTION_KEY`, then
 `python3 -m app.main both`. Tests: `python3 -m unittest discover -s tests -v`.
 MIT licensed.
+
+## Product types, moderation, socials, affiliate
+
+- Sellers pick a product type when adding a listing: **digital**
+  (coordinates/guide — Telegram Stars only), **physical good**, or **real
+  service**. Physical goods and services are published **only after
+  moderation**, because a payment-rules violation can get the bot blocked
+  and hurts the marketplace's reputation; sellers are told the check may
+  take time.
+- Moderators can move a listing to another type/category, reject or block a
+  listing or a seller with a reason; the seller is notified in the bot.
+- Optional **expedited moderation** (default 100 ⭐, price in boss settings):
+  paid by a normal Stars invoice (idempotent), moves the listing to the top
+  of the moderation queue flagged "🚨 Оплачена ускоренная модерация" and
+  sends an emergency notification to `OWNER_TELEGRAM_ID`. Payment does not
+  guarantee approval.
+- Author/shop and platform socials — Instagram, TikTok, YouTube, Telegram
+  channel, website — are empty by default, validated, and shown as buttons
+  only when filled. The profile shows the user's own referral link with its
+  owner, a share button and referral statistics; the admin lists referrals
+  with link owner, who invited whom, and awards.
+- **Telegram Stars Affiliate Program**: the bot has a section explaining how
+  users join (Settings → My Stars) and how the owner enables it (bot/mini
+  app profile → Affiliate Program). There is no Bot API method to create a
+  program, so enabling is manual by the owner; commission/duration are boss
+  settings defaulting to 0/off because they can later only be increased.

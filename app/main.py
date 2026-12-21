@@ -1,5 +1,6 @@
 """Entry point.
 
+    python3 -m app.main setup   # first-run wizard (physical goods? yes/no)
     python3 -m app.main seed    # create DB + seed data only
     python3 -m app.main bot     # run the Telegram bot (needs BOT_TOKEN)
     python3 -m app.main admin   # run the admin panel only
@@ -19,6 +20,7 @@ from .bot import Bot
 from .config import Config
 from .db import Database
 from .seed import seed
+from .setup_wizard import maybe_run_wizard, run_wizard
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,17 +40,22 @@ def main(argv: list[str] | None = None) -> int:
     if mode == "backup-db" and len(argv) > 1:
         print("[backup-db]", backup_sqlite_file(config.db_path, argv[1]))
         return 0
+    if mode == "setup":
+        run_wizard(db)
+        return 0
     if mode == "seed":
         print("[seed] done")
         return 0
     if mode == "admin":
         run_admin(config, db).serve_forever()
         return 0
+    if mode in ("bot", "both", "admin"):
+        maybe_run_wizard(db, interactive=sys.stdin.isatty())
     if mode in ("bot", "both"):
-        if not config.bot_token:
+        if not config.bot_token and not config.telegram_connector:
             print("BOT_TOKEN is not set. Copy .env.example to .env and fill it in "
-                  "(create a bot in @BotFather). Admin panel can run without it: "
-                  "python3 -m app.main admin")
+                  "(create a bot in @BotFather), or set TELEGRAM_CONNECTOR. "
+                  "Admin panel can run without it: python3 -m app.main admin")
             return 2
         if mode == "both":
             server = run_admin(config, db)

@@ -14,10 +14,12 @@ from pathlib import Path
 from .db import Database
 
 TABLES = [
-    "settings", "countries", "cities", "categories", "users", "managed_bots",
+    "settings", "countries", "regions", "cities", "categories", "users", "managed_bots",
     "shops", "listings",
     "promocodes", "user_promos", "orders", "purchases", "ledger",
-    "withdrawal_requests", "reviews",
+    "withdrawal_requests", "reviews", "partnership_proposals",
+    "campaigns", "referrals", "campaign_awards", "balance_snapshots",
+    "crypto_orders", "support_requests", "moderation_payments",
 ]
 
 
@@ -43,23 +45,37 @@ def import_json(db: Database, data: dict) -> dict:
     if data.get("format") != "telegram-places-marketplace":
         raise ValueError("Неизвестный формат экспорта")
     tables = data.get("tables") or {}
+    if not isinstance(tables, dict):
+        raise ValueError("tables must be an object")
     counts = {}
-    with db._lock:
+    with db.transaction():
         db.conn.execute("PRAGMA foreign_keys = OFF")
         try:
             for table in reversed(TABLES):
                 db.conn.execute(f"DELETE FROM {table}")
             for table in TABLES:
                 rows = tables.get(table) or []
+                if not isinstance(rows, list):
+                    raise ValueError(f"{table}: rows must be a list")
+                # Column names come from the schema, never from the file:
+                # a crafted export cannot inject SQL through a key name.
+                allowed = {r[1] for r in db.conn.execute(
+                    f"PRAGMA table_info({table})")}
                 for row in rows:
-                    columns = ", ".join(row)
-                    marks = ", ".join("?" for _ in row)
+                    if not isinstance(row, dict):
+                        raise ValueError(f"{table}: row must be an object")
+                    clean = {k: v for k, v in row.items() if k in allowed}
+                    if table == "managed_bots":
+                        clean["token"] = ""  # tokens never travel in backups
+                    if not clean:
+                        continue
+                    columns = ", ".join(clean)
+                    marks = ", ".join("?" for _ in clean)
                     db.conn.execute(
                         f"INSERT INTO {table} ({columns}) VALUES ({marks})",
-                        tuple(row.values()),
+                        tuple(clean.values()),
                     )
                 counts[table] = len(rows)
-            db.conn.commit()
         finally:
             db.conn.execute("PRAGMA foreign_keys = ON")
     return counts
