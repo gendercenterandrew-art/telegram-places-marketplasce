@@ -14,19 +14,20 @@ import io
 
 from .telegram_api import TelegramError
 
-# key -> (emoji, caption lines, background RGB)
+# key -> (emoji, short caption, accent RGB). Captions are deliberately
+# 1-2 words: the big central symbol carries the meaning, text never
+# overflows (auto-fitted into a pill with margins in render below).
 STICKERS = {
-    "welcome": ("📍", ["Places", "Market"], (37, 99, 235)),
-    "purchase": ("🎉", ["Координаты", "открыты!"], (22, 163, 74)),
-    "eco": ("🌿", ["Не мусорить,", "беречь место"], (13, 148, 136)),
-    "buy": ("🛒", ["Купить", "координаты"], (234, 88, 12)),
-    "stars": ("⭐", ["Telegram", "Stars"], (202, 138, 4)),
-    "partner": ("🤝", ["Предложение", "сотрудничества"], (124, 58, 237)),
-    # Bright additions, readable on dark theme (white outline + saturated bg)
-    "add_place": ("✨", ["Добавить", "место"], (219, 39, 119)),
-    "verified": ("✅", ["Верифи-", "цировано"], (5, 150, 105)),
-    "discount": ("🔥", ["Скидка!", "Успей"], (220, 38, 38)),
-    "support": ("🆘", ["Поддержка", "на связи"], (2, 132, 199)),
+    "welcome": ("📍", ["Places Market"], (37, 99, 235)),
+    "purchase": ("🔓", ["Открыто!"], (22, 163, 74)),
+    "eco": ("🌱", ["Береги место"], (13, 148, 136)),
+    "buy": ("🛒", ["Купить"], (234, 88, 12)),
+    "stars": ("⭐", ["Stars"], (202, 138, 4)),
+    "partner": ("🤝", ["Партнёрство"], (124, 58, 237)),
+    "add_place": ("✨", ["Новое место"], (219, 39, 119)),
+    "verified": ("🛡️", ["Проверено"], (5, 150, 105)),
+    "discount": ("🏷️", ["Скидка!"], (220, 38, 38)),
+    "support": ("💬", ["Помощь"], (2, 132, 199)),
     # Neutral country icons instead of flags (same style)
     "country_ua": ("🌻", ["Украина"], (234, 179, 8)),
     "country_at": ("🏔️", ["Австрия"], (14, 116, 144)),
@@ -38,40 +39,98 @@ STICKERS = {
     "country_ru": ("🌍", ["Россия"], (71, 85, 105)),
 }
 SETTING_KEYS = {key: f"sticker_{key}_id" for key in STICKERS}
+# Bump when the artwork changes: ensure_sticker_pack then replaces the
+# stickers in the existing pack in place (same pack link).
+STICKER_DESIGN_VERSION = "2"
+_NAVY = (16, 24, 64, 255)
+_SKY = (125, 211, 252, 255)  # avatar background
+_RAINBOW = [(239, 68, 68), (249, 115, 22), (250, 204, 21),
+            (34, 197, 94), (14, 165, 233), (168, 85, 247)]
+
+
+def _big_emoji(emoji: str, box: int = 300):
+    """Render a colour emoji and upscale it to fill `box` px."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    canvas = Image.new("RGBA", (320, 320), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.truetype(
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", 109)
+    draw.text((160, 160), emoji, font=font, anchor="mm",
+              embedded_color=True)
+    bbox = canvas.getbbox()
+    if not bbox:
+        return None
+    glyph = canvas.crop(bbox)
+    scale = box / max(glyph.size)
+    return glyph.resize((max(1, round(glyph.width * scale)),
+                         max(1, round(glyph.height * scale))),
+                        Image.LANCZOS)
+
+
+def _fit_font(draw, text: str, max_width: int, start: int = 60):
+    from PIL import ImageFont
+
+    for size in range(start, 27, -2):
+        for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                     "/usr/share/fonts/truetype/liberation/"
+                     "LiberationSans-Bold.ttf"):
+            try:
+                font = ImageFont.truetype(path, size)
+            except Exception:
+                continue
+            if draw.textlength(text, font=font) <= max_width:
+                return font
+            break
+    return ImageFont.load_default()
 
 
 def render_sticker_png(emoji: str, lines: list[str],
                        background: tuple[int, int, int]) -> bytes:
-    """512x512 transparent PNG: rounded badge, big emoji, bold caption."""
-    from PIL import Image, ImageDraw, ImageFont
+    """512x512 transparent PNG in the avatar style: sky-blue badge with
+    navy outline, rainbow arc, huge central symbol on a white disc and
+    a short auto-fitted caption pill. Readable on dark and light."""
+    from PIL import Image, ImageDraw
 
     img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([16, 16, 496, 496], radius=96,
-                           fill=background + (255,))
-    draw.rounded_rectangle([16, 16, 496, 496], radius=96,
-                           outline=(255, 255, 255, 255), width=10)
+    draw.rounded_rectangle([14, 14, 498, 498], radius=104,
+                           fill=_SKY, outline=_NAVY, width=11)
+    # Rainbow arc across the top, clipped inside the badge.
+    arc = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    adraw = ImageDraw.Draw(arc)
+    for i, colour in enumerate(_RAINBOW):
+        r = 196 - i * 17
+        adraw.arc([256 - r, 238 - r, 256 + r, 238 + r],
+                  start=180, end=360, fill=colour + (255,), width=16)
+    mask = Image.new("L", (512, 512), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([20, 20, 492, 492], radius=98,
+                                           fill=255)
+    img.paste(arc, (0, 0), Image.composite(
+        arc.split()[3], Image.new("L", (512, 512), 0), mask))
+    draw = ImageDraw.Draw(img)
+    # White disc with accent ring — the symbol lives here, big.
+    draw.ellipse([86, 66, 426, 406], fill=(255, 255, 255, 255),
+                 outline=background + (255,), width=13)
     try:
-        emoji_font = ImageFont.truetype(
-            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", 109)
-        draw.text((256, 150), emoji, font=emoji_font, anchor="mm",
-                  embedded_color=True)
+        glyph = _big_emoji(emoji, box=292)
     except Exception:
-        pass  # caption alone still reads fine
-    font = None
-    for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
-        try:
-            font = ImageFont.truetype(path, 54)
-            break
-        except Exception:
-            continue
-    y = 300
-    for line in lines:
-        draw.text((256, y), line, font=font, anchor="mm",
-                  fill=(255, 255, 255, 255),
-                  stroke_width=2, stroke_fill=(0, 0, 0, 90))
-        y += 66
+        glyph = None
+    if glyph is not None:
+        img.paste(glyph, (256 - glyph.width // 2,
+                          236 - glyph.height // 2), glyph)
+        draw = ImageDraw.Draw(img)
+    # Caption pill: text auto-fits with margins, never overflows.
+    caption = " ".join(lines)
+    font = _fit_font(draw, caption, max_width=384)
+    text_w = draw.textlength(caption, font=font)
+    pill_w = min(452, text_w + 72)
+    x0, x1 = 256 - pill_w / 2, 256 + pill_w / 2
+    draw.rounded_rectangle([x0, 402, x1, 480], radius=39,
+                           fill=_NAVY, outline=(255, 255, 255, 255),
+                           width=6)
+    draw.text((256, 442), caption, font=font, anchor="mm",
+              fill=(255, 255, 255, 255))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
@@ -139,7 +198,9 @@ def ensure_sticker_pack(api, db, owner_telegram_id: int,
     """
     existing = {key: db.get_setting(setting)
                 for key, setting in SETTING_KEYS.items()}
-    if all(existing.values()):
+    if (all(existing.values())
+            and db.get_setting("sticker_design_version")
+            == STICKER_DESIGN_VERSION):
         return existing
     if not owner_telegram_id or not bot_username:
         return {k: v for k, v in existing.items() if v}
@@ -149,6 +210,24 @@ def ensure_sticker_pack(api, db, owner_telegram_id: int,
         stickers = pack.get("stickers") or []
     except TelegramError:
         stickers = []
+    if stickers and len(stickers) == len(STICKERS):
+        # Artwork changed: replace each sticker in the same pack.
+        try:
+            for (key, (emoji, lines, bg)), old in zip(
+                    STICKERS.items(), stickers):
+                uploaded = api.upload_sticker_file(
+                    owner_telegram_id, render_sticker_png(emoji, lines, bg))
+                api.replace_sticker_in_set(
+                    owner_telegram_id, name, old["file_id"],
+                    {"sticker": uploaded["file_id"], "format": "static",
+                     "emoji_list": [emoji]})
+            pack = api.get_sticker_set(name)
+            stickers = pack.get("stickers") or []
+            print(f"[stickers] pack updated to design "
+                  f"v{STICKER_DESIGN_VERSION}")
+        except Exception as exc:
+            print(f"[stickers] pack update skipped: {exc}")
+            return {k: v for k, v in existing.items() if v}
     if not stickers:
         try:
             inputs = []
@@ -179,5 +258,6 @@ def ensure_sticker_pack(api, db, owner_telegram_id: int,
             result[key] = file_id
     if result:
         db.set_setting("sticker_pack_name", name)
+        db.set_setting("sticker_design_version", STICKER_DESIGN_VERSION)
         print(f"[stickers] pack ready: https://t.me/addstickers/{name}")
     return result

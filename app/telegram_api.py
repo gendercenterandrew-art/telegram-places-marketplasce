@@ -10,6 +10,7 @@ Two auth modes:
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -66,7 +67,10 @@ class TelegramAPI:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")
             raise TelegramError(f"{method} HTTP {exc.code}: {body[:500]}") from exc
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, http.client.HTTPException,
+                OSError, ValueError) as exc:
+            # RemoteDisconnected & friends are not URLError: left uncaught
+            # they kill the polling loop instead of triggering its retry.
             raise TelegramError(f"{method} network error: {exc}") from exc
         if not payload.get("ok"):
             raise TelegramError(f"{method} failed: {payload.get('description')}")
@@ -273,6 +277,13 @@ class TelegramAPI:
 
     def get_sticker_set(self, name: str):
         return self.call("getStickerSet", name=name)
+
+    def replace_sticker_in_set(self, user_id: int, name: str,
+                               old_sticker: str, sticker: dict):
+        """Bot API replaceStickerInSet: swap artwork, keep pack link."""
+        return self.call("replaceStickerInSet", user_id=user_id,
+                         name=name, old_sticker=old_sticker,
+                         sticker=sticker)
 
     def get_managed_bot_token(self, bot_user_id: int):
         """Token of a managed (child) bot.
