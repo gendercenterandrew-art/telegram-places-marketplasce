@@ -20,7 +20,18 @@ TABLES = [
     "withdrawal_requests", "reviews", "partnership_proposals",
     "campaigns", "referrals", "campaign_awards", "balance_snapshots",
     "crypto_orders", "support_requests", "moderation_payments",
+    "free_claims", "escrow_deals", "user_custom_socials",
+    "conversations", "relay_messages", "user_blocks",
+    "verification_requests", "reports",
+    "favorites", "saved_searches", "author_subscriptions",
+    "offers", "listing_holds",
 ]
+
+# Honest note: listing photos are Telegram file_id values. They usually
+# keep working for the same bot, but may NOT survive moving to a new
+# bot. download_photos() below optionally saves the actual files into
+# the backup folder (needs a direct BOT_TOKEN; in connector mode the
+# token never reaches this process, so photos cannot be downloaded).
 
 
 def export_json(db: Database) -> dict:
@@ -99,3 +110,76 @@ def write_export(db: Database, destination: str) -> str:
 def read_import(db: Database, source: str) -> dict:
     data = json.loads(Path(source).read_text(encoding="utf-8"))
     return import_json(db, data)
+
+
+def auto_backup(db: Database, directory: str = "backups",
+                keep: int = 14) -> str:
+    """Daily JSON backup with rotation (called from the bot sweep).
+
+    One file per day: backup-YYYY-MM-DD.json; older files beyond
+    ``keep`` are deleted. Returns the path written (or today's
+    existing file — idempotent within a day).
+    """
+    folder = Path(directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    today = datetime.now(timezone.utc).date().isoformat()
+    destination = folder / f"backup-{today}.json"
+    if not destination.exists():
+        write_export(db, str(destination))
+    files = sorted(folder.glob("backup-*.json"))
+    for old in files[:-max(1, keep)] if len(files) > keep else []:
+        old.unlink(missing_ok=True)
+    return str(destination)
+
+
+def download_photos(db: Database, bot_token: str,
+                    directory: str = "backups/photos") -> dict:
+    """Optionally download listing photos (file_id) into the backup.
+
+    Needs a direct BOT_TOKEN (self-host mode). In connector mode the
+    token is not available to this process and photos stay as file_id
+    only — they may not survive moving to a new bot.
+    """
+    import urllib.request
+
+    from .telegram_api import TelegramAPI, TelegramError
+
+    if not bot_token:
+        return {"downloaded": 0, "skipped": 0,
+                "note": "Нет прямого BOT_TOKEN: фото остались file_id "
+                        "и могут не пережить смену бота."}
+    api = TelegramAPI(bot_token)
+    folder = Path(directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    downloaded = skipped = 0
+    seen: set[str] = set()
+    for row in db.query("SELECT photo_urls, secret_photo FROM listings"):
+        file_ids = []
+        try:
+            file_ids += [p for p in json.loads(row["photo_urls"] or "[]")
+                         if isinstance(p, str) and not p.startswith("http")]
+        except ValueError:
+            pass
+        if row.get("secret_photo") and not str(
+                row["secret_photo"]).startswith("http"):
+            file_ids.append(row["secret_photo"])
+        for file_id in file_ids:
+            if file_id in seen:
+                continue
+            seen.add(file_id)
+            try:
+                info = api.call("getFile", file_id=file_id)
+                file_path = (info or {}).get("file_path") or ""
+                if not file_path:
+                    skipped += 1
+                    continue
+                url = (f"https://api.telegram.org/file/bot{bot_token}/"
+                       f"{file_path}")
+                target = folder / Path(file_path).name
+                with urllib.request.urlopen(url, timeout=30) as response:
+                    target.write_bytes(response.read())
+                downloaded += 1
+            except (TelegramError, OSError, ValueError):
+                skipped += 1
+    return {"downloaded": downloaded, "skipped": skipped,
+            "note": "Фото сохранены рядом с бэкапом."}

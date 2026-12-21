@@ -453,3 +453,98 @@ MIT licensed.
   app profile → Affiliate Program). There is no Bot API method to create a
   program, so enabling is manual by the owner; commission/duration are boss
   settings defaulting to 0/off because they can later only be increased.
+
+## Nearby, free, escrow, secret delivery
+
+- **📍 Near me**: the user shares a location (`request_location`), radius
+  1/5/25/100 km, listings sorted by haversine distance. Exact coordinates
+  of paid places are never shown — only approximate distance and district.
+  The search location is not persisted. Pickup locations are fuzzed to
+  ~1 km; users are warned not to share their home address.
+- **🎁 Free / sell nearby**: free listings (price 0, "Забрать" connects via
+  the bot without personal contacts, seller marks "забрано") and nearby
+  goods with a pickup location auto-filled from a shared location.
+- **🔒 Escrow**: buyer pays Stars to the bot, the amount is held in the
+  internal ledger (Stars physically sit on the bot balance — the hold is
+  marketplace accounting, stated honestly in the UI). Seller marks
+  delivered → buyer confirms → release after a configurable delay
+  (default 24 h, 0 = immediately) or auto-release if the buyer stays
+  silent (default 72 h). 15% commission on release. Disputes freeze the
+  deal; the admin refunds (Telegram `refundStarPayment` first, ledger
+  compensation as fallback), pays the seller, or splits.
+- **🔐 Secret delivery**: seller attaches a hidden photo + text (address,
+  lock code, instructions). Preview never shows it; it is sent after
+  payment, or for escrow either right after payment-to-hold or after
+  buyer confirmation (seller's choice). Secrets are redacted from
+  reviews, the showcase channel and logs.
+- **Fast seller path**: "🛍 Я продаю физические товары" / author quick
+  path — title → photo → where → price → delivery (pay for secret text /
+  secret picture / pickup / escrow) → preview → moderation, in a few taps.
+- Contact with authors is **only through the bot** (relay dialogs, no
+  username disclosure, anti-spam, blocking). Reports (fraud = critical)
+  are prioritised in the admin panel. **🔥 Top** ranks by sales/rating/
+  views with paid promotion (price in boss settings); Telegram does not
+  allow coloured buttons, so badges are emoji (🔥💎⭐).
+- **✅ Seller verification**: badge in profile/cards; 50,000 ⭐, free
+  until 2027-01-01, −70% until 2027-02-01, −10% until 2027-03-01
+  (Europe/Kyiv, prices/dates in boss settings, campaign in the promo
+  engine with auto-hide and history). Application = who you are, socials,
+  document links/description — no passport uploads. Payment does not
+  guarantee approval.
+- Favorites with price-drop alerts, saved search, author subscriptions,
+  make-an-offer bargaining (accepted price = personal 48 h invoice),
+  48 h holds, similar listings, trust badges. Notifications are capped
+  per user and can be switched off in the profile.
+- Languages: main screens RU/EN/UK/SK; long add-listing dialogs are
+  still Russian (stated honestly in the profile).
+
+## Plugins and moderation extension point
+
+Owner-installed plugins live in `plugins/` (see `plugins/README.md` and
+`plugins/example_badge.py`): manifest + menu/card/payment/callback/text/
+sweep hooks, enabled by name in boss settings (`plugins_enabled`).
+Nothing is downloaded or executed automatically — only code the owner
+installs.
+
+Bundled plugin `vienna_transport` («🚇 Вена: транспорт») is **on by
+default** for the places template with Austria in the main menu
+countries (saving `plugins_enabled` in the admin panel overrides the
+default; empty = off). It is a legal-ticket helper only: a calculator
+for the cheapest legitimate Wiener Linien option (2026 digital fares:
+single €3.00, 24 h €9.70, 7 days €25.20, 31 days €65.20, Jahreskarte
+€461 digital/€467 card, Jugend/Senior €294/€300, KlimaTicket Ö
+€1400/€1050 — always re-check current prices), renewal reminders
+30/7/1 days before a Jahreskarte/KlimaTicket expires (with the
+monthly-debit auto-renewal / cancel-one-month-before warning), a
+general «keep your ticket handy» trip reminder (line + exit station),
+passenger reports about delays (top priority), closed stations,
+repairs and crowding (2 h TTL), saved frequent routes with delay
+notifications (route input by text, line+stations, or geolocation
+nearest-station),
+and links to the official WienMobil ticket shop and klimaticket.at.
+No tickets are sold inside the bot, and inspector locations or
+warnings about specific checks are not collected or shown.
+
+Illegal goods are currently caught by **manual moderation** (all
+physical/service listings are moderated; reports are prioritised). The
+owner's future AI moderation plugs into `moderation_ai_hook`
+(`app/moderation.py`, default OFF, interface: check listing →
+`ok`/`flag`/`block` with a reason, via a plugin `moderation` hook and
+the `moderation_ai_enabled` setting). No AI is connected by default.
+
+## Backups and moving to a new bot
+
+- Automatic daily JSON backup into `backups/` with rotation (14 files),
+  plus manual export/import in the admin panel. The export covers users,
+  listings, orders, balances (ledger), reviews, campaigns and settings.
+  Child-bot tokens never travel in backups.
+- Honest limit: listing photos are Telegram `file_id` values and may not
+  survive a bot change. The admin panel can optionally download the
+  actual photo files into `backups/photos` (needs a direct `BOT_TOKEN`;
+  in connector mode the token never reaches this process).
+- **Migration plan** (bot blocked / fresh start): create a new bot in
+  @BotFather → put the new token into `.env` as `BOT_TOKEN` (keep
+  `TOKEN_ENCRYPTION_KEY`/`ADMIN_PASSWORD`) → import the backup
+  (`python3 -m app.migrate backup.json marketplace.db` or the admin
+  form) → `python3 -m app.main both` → announce the new bot with the
+  admin broadcast (through the old bot while it works) or a channel post.

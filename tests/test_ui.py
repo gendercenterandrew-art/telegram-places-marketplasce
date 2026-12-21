@@ -117,7 +117,7 @@ class BotUiTest(unittest.TestCase):
         self.assertTrue(rows[0][0][0].startswith("🌻"), rows[0])  # neutral icon, no flag
         self.assertIn("Украина", rows[0][0][0])
         flat = [label for row in rows for label, _ in row]
-        for needle in ("✨➕ Добавить место", "🎁 Акции и приведи друга",
+        for needle in ("✨ Добавить товар или место", "🎁 Акции и приведи друга",
                        "🤖 Персональный бот", "👤 Профиль", "ℹ️ Ещё",
                        "🆘 Поддержка"):
             self.assertIn(needle, flat)

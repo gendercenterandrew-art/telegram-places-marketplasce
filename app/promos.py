@@ -33,6 +33,7 @@ SLUG_EARNINGS_DAYS = "new_year_earnings_days"
 SLUG_REFERRAL = "referral_friend"
 SLUG_WITHDRAWAL = "withdrawal_100"
 SLUG_PURCHASE_DISCOUNT = "purchase_discount"
+SLUG_VERIFICATION = "seller_verification"
 
 
 def tz(config: Config) -> ZoneInfo:
@@ -162,6 +163,22 @@ def campaign_definitions(config: Config) -> list[dict]:
             "params": {"min_withdrawal_stars":
                        config.promo_min_withdrawal_stars},
         },
+        {
+            "slug": SLUG_VERIFICATION, "kind": "verification",
+            "title": "✅ Верификация продавца: бесплатно до 1 января",
+            "description": (
+                "Бейдж «✅ Верифицированный продавец». Обычная цена "
+                "50 000 ⭐; до 1 января — бесплатно, до 1 февраля — "
+                "скидка 70% (15 000 ⭐), до 1 марта — скидка 10% "
+                "(45 000 ⭐). Заявка проходит модерацию, оплата не "
+                "гарантирует одобрение."),
+            "starts_at": start.isoformat(),
+            "ends_at": _dt("2027-03-01", zone).isoformat(),
+            "params": {"price_stars": 50000,
+                       "free_until": "2027-01-01",
+                       "discount70_until": "2027-02-01",
+                       "discount10_until": "2027-03-01"},
+        },
     ]
 
 
@@ -213,6 +230,50 @@ def active_campaigns(db: Database, config: Config,
     ensure_campaigns(db, config)
     return [c for c in db.query("SELECT * FROM campaigns ORDER BY id")
             if campaign_is_active(c, now, zone)]
+
+
+def verification_price(db: Database, config: Config,
+                       now: datetime | None = None) -> dict:
+    """Seller-verification price with promo tiers (boss settings win).
+
+    Full price 50,000 Stars; free until 2027-01-01, -70% until
+    2027-02-01, -10% until 2027-03-01 (Europe/Kyiv). Dates/prices are
+    editable in admin settings; the campaign row keeps the history and
+    auto-hides after 2027-03-01.
+    """
+    zone = tz(config)
+    now = now or datetime.now(zone)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=zone)
+
+    def _int_setting(key: str, default: int) -> int:
+        try:
+            return max(0, int(db.get_setting(key, str(default)) or default))
+        except (TypeError, ValueError):
+            return default
+
+    full = _int_setting("verification_price_stars", 50000)
+    tiers = [
+        ("free", db.get_setting("verification_free_until", "2027-01-01"),
+         0, "бесплатно по акции"),
+        ("discount70",
+         db.get_setting("verification_discount70_until", "2027-02-01"),
+         _percent_of(full, 30), "скидка 70% по акции"),
+        ("discount10",
+         db.get_setting("verification_discount10_until", "2027-03-01"),
+         _percent_of(full, 90), "скидка 10% по акции"),
+    ]
+    for tier, until_raw, price, label in tiers:
+        try:
+            until = _dt(str(until_raw), zone)
+        except (TypeError, ValueError):
+            continue
+        if now < until:
+            return {"price_stars": price, "full_price_stars": full,
+                    "tier": tier, "label": label,
+                    "until": until.date().isoformat()}
+    return {"price_stars": full, "full_price_stars": full,
+            "tier": "full", "label": "полная цена", "until": ""}
 
 
 def _percent_of(amount: int, percent: float) -> int:

@@ -330,7 +330,7 @@ class DialogRolesAnalyticsTest(unittest.TestCase):
         self.assertTrue(any("🌍 Другие страны" in t for t in labels))
         self.assertFalse(any("Россия" in t or "Испания" in t
                              for t in labels))
-        self.assertTrue(any("✨➕ Добавить место" in t for t in labels))
+        self.assertTrue(any("✨ Добавить товар или место" in t for t in labels))
         # Second level: the rest, Russia with neutral 🌍, no flag.
         self.bot.show_other_countries(42)
         other = [t for t, _d in buttons(self.api)]

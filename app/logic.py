@@ -180,6 +180,9 @@ CATEGORY_EMOJI = {
     "city_photo": "📸",
     "routes": "🗺",
     "astro": "🌌",
+    "free": "🎁",
+    "goods": "🛍",
+    "rent": "🏠",
 }
 
 
@@ -399,6 +402,71 @@ def google_maps_url(text: str) -> str | None:
 def fill_mark(count: int) -> str:
     """Catalog fill marker: 🌱 empty / 📍 N places."""
     return "🌱 пусто" if not count else f"📍 {count} мест"
+
+
+# ------------------------------------------------------------ nearby search
+NEARBY_RADII_KM = (1, 5, 25, 100)
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Great-circle distance in kilometres."""
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlmb = math.radians(lng2 - lng1)
+    a = (math.sin(dphi / 2) ** 2
+         + math.cos(phi1) * math.cos(phi2) * math.sin(dlmb / 2) ** 2)
+    return 6371.0088 * 2 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def listing_coordinates(listing: dict) -> tuple[float, float] | None:
+    """Stored lat/lng, falling back to parsing the paid coordinates text
+    (older listings). Callers must never show the result to buyers."""
+    lat, lng = listing.get("latitude"), listing.get("longitude")
+    try:
+        if lat is not None and lng is not None:
+            lat, lng = float(lat), float(lng)
+            if -90 <= lat <= 90 and -180 <= lng <= 180 and (lat or lng):
+                return lat, lng
+    except (TypeError, ValueError):
+        pass
+    return parse_coordinates(listing.get("coordinates_text") or "")
+
+
+def format_distance(distance_km: float) -> str:
+    """Approximate distance only — rounded so it cannot pinpoint a
+    paid place or a seller's home."""
+    if distance_km < 1:
+        metres = max(100, int(round(distance_km * 10)) * 100)
+        return f"≈{metres} м"
+    if distance_km < 10:
+        return f"≈{round(distance_km * 2) / 2:.1f} км".replace(".0", "")
+    return f"≈{int(round(distance_km))} км"
+
+
+def nearby_listings(listings: list[dict], lat: float, lng: float,
+                    radius_km: float) -> list[dict]:
+    """Approved listings within radius, nearest first.
+
+    Returned rows are sanitised: exact coordinates and paid details are
+    stripped, only the approximate distance is added."""
+    result = []
+    for listing in listings:
+        if listing.get("taken_at"):
+            continue
+        coords = listing_coordinates(listing)
+        if not coords:
+            continue
+        distance = haversine_km(lat, lng, coords[0], coords[1])
+        if distance > radius_km:
+            continue
+        row = {k: v for k, v in listing.items()
+               if k not in ("coordinates_text", "full_details",
+                            "latitude", "longitude")}
+        row["distance_km"] = distance
+        row["distance_text"] = format_distance(distance)
+        result.append(row)
+    result.sort(key=lambda r: (r["distance_km"], r["id"]))
+    return result
 
 
 # ------------------------------------------------- free-text place resolving

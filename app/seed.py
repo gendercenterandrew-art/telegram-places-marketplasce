@@ -78,6 +78,9 @@ CATEGORIES = [
     ("city_photo", "Городские фототочки", None),
     ("routes", "Маршруты и гайды", None),
     ("astro", "Звёздное небо", None),
+    ("free", "🎁 Отдам бесплатно", None),
+    ("goods", "🛍 Вещи рядом", None),
+    ("rent", "🏠 Аренда и услуги с гарантией", None),
 ]
 
 # title, city, category slug, district, price, description
@@ -140,9 +143,23 @@ def seed_usa(db: Database) -> None:
         db.ensure_city(country["id"], city_name, state_ids[state_name])
 
 
+def seed_nearby_categories(db: Database) -> None:
+    """Idempotent 🎁 free / 🛍 goods categories for existing DBs."""
+    for index, (slug, name) in enumerate(
+            [("free", "🎁 Отдам бесплатно"), ("goods", "🛍 Вещи рядом"),
+             ("rent", "🏠 Аренда и услуги с гарантией")],
+            start=20):
+        if not db.one("SELECT id FROM categories WHERE slug = ? "
+                      "AND shop_id IS NULL", (slug,)):
+            db.execute(
+                "INSERT INTO categories (name, slug, sort_order) "
+                "VALUES (?,?,?)", (name, slug, index))
+
+
 def seed(db: Database) -> bool:
     """Insert seed data if the catalog is empty. Returns True when seeded."""
     if db.one("SELECT id FROM countries LIMIT 1"):
+        seed_nearby_categories(db)
         seed_regions(db)
         seed_usa(db)
         if not db.get_setting("country_order_v2"):

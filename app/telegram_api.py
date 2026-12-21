@@ -237,6 +237,11 @@ class TelegramAPI:
                 pass
         return self.call("sendInvoice", chat_id=chat_id, **params)
 
+    def refund_star_payment(self, user_id: int, charge_id: str):
+        """Bot API refundStarPayment: refund a Stars payment to buyer."""
+        return self.call("refundStarPayment", user_id=user_id,
+                         telegram_payment_charge_id=charge_id)
+
     def answer_pre_checkout(self, query_id: str, ok: bool, error_message: str = ""):
         return self.call(
             "answerPreCheckoutQuery", pre_checkout_query_id=query_id, ok=ok,

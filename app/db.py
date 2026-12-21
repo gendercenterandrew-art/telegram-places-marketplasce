@@ -246,6 +246,133 @@ CREATE TABLE IF NOT EXISTS moderation_payments (
     created_at TEXT NOT NULL,
     paid_at TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS free_claims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id INTEGER NOT NULL REFERENCES listings(id),
+    claimer_id INTEGER NOT NULL REFERENCES users(id),
+    status TEXT NOT NULL DEFAULT 'pending', -- pending | taken | closed
+    created_at TEXT NOT NULL,
+    UNIQUE(listing_id, claimer_id)
+);
+CREATE TABLE IF NOT EXISTS escrow_deals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id INTEGER NOT NULL REFERENCES listings(id),
+    buyer_id INTEGER NOT NULL REFERENCES users(id),
+    seller_id INTEGER NOT NULL REFERENCES users(id),
+    amount_stars INTEGER NOT NULL,
+    commission_stars INTEGER NOT NULL DEFAULT 0,
+    seller_amount_stars INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending_payment',
+    -- pending_payment|held|delivered|confirmed|disputed|released|refunded|split|cancelled
+    telegram_payment_charge_id TEXT UNIQUE,
+    secret_delivered INTEGER NOT NULL DEFAULT 0,
+    paid_at TEXT DEFAULT '',
+    delivered_at TEXT DEFAULT '',
+    confirmed_at TEXT DEFAULT '',
+    release_at TEXT DEFAULT '',
+    dispute_by_id INTEGER REFERENCES users(id),
+    dispute_reason TEXT DEFAULT '',
+    admin_decision TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_custom_socials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conversations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_a_id INTEGER NOT NULL REFERENCES users(id),
+    user_b_id INTEGER NOT NULL REFERENCES users(id),
+    listing_id INTEGER REFERENCES listings(id),
+    created_at TEXT NOT NULL,
+    last_at TEXT NOT NULL,
+    UNIQUE(user_a_id, user_b_id, listing_id)
+);
+CREATE TABLE IF NOT EXISTS relay_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    sender_id INTEGER NOT NULL REFERENCES users(id),
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_blocks (
+    blocker_id INTEGER NOT NULL REFERENCES users(id),
+    blocked_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(blocker_id, blocked_id)
+);
+CREATE TABLE IF NOT EXISTS verification_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    about TEXT NOT NULL DEFAULT '',
+    socials TEXT NOT NULL DEFAULT '',
+    docs_links TEXT NOT NULL DEFAULT '',
+    price_stars INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending_review',
+    charge_id TEXT UNIQUE,
+    decision_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    decided_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reporter_id INTEGER NOT NULL REFERENCES users(id),
+    target_type TEXT NOT NULL DEFAULT 'listing',
+    target_id INTEGER NOT NULL DEFAULT 0,
+    target_user_id INTEGER REFERENCES users(id),
+    category TEXT NOT NULL DEFAULT 'other',
+    priority INTEGER NOT NULL DEFAULT 2,
+    text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    decision TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    decided_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS favorites (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    listing_id INTEGER NOT NULL REFERENCES listings(id),
+    price_stars_at_add INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, listing_id)
+);
+CREATE TABLE IF NOT EXISTS saved_searches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    city_id INTEGER REFERENCES cities(id),
+    category_id INTEGER REFERENCES categories(id),
+    keyword TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS author_subscriptions (
+    subscriber_id INTEGER NOT NULL REFERENCES users(id),
+    author_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(subscriber_id, author_id)
+);
+CREATE TABLE IF NOT EXISTS offers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id INTEGER NOT NULL REFERENCES listings(id),
+    buyer_id INTEGER NOT NULL REFERENCES users(id),
+    amount_stars INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    counter_stars INTEGER NOT NULL DEFAULT 0,
+    order_id INTEGER REFERENCES orders(id),
+    expires_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    decided_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS listing_holds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id INTEGER NOT NULL REFERENCES listings(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    status TEXT NOT NULL DEFAULT 'active',
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS balance_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
@@ -352,6 +479,24 @@ class Database:
             ("listings", "views_count", "INTEGER DEFAULT 0"),
             ("listings", "visibility", "TEXT DEFAULT 'both'"),
             ("users", "language", "TEXT DEFAULT 'ru'"),
+            ("listings", "is_free", "INTEGER DEFAULT 0"),
+            ("listings", "latitude", "REAL"),
+            ("listings", "longitude", "REAL"),
+            ("listings", "taken_at", "TEXT DEFAULT ''"),
+            ("listings", "taken_by_id",
+             "INTEGER REFERENCES users(id)"),
+            ("listings", "is_escrow", "INTEGER DEFAULT 0"),
+            ("listings", "secret_text", "TEXT DEFAULT ''"),
+            ("listings", "secret_photo", "TEXT DEFAULT ''"),
+            ("listings", "secret_release", "TEXT DEFAULT 'on_payment'"),
+            ("users", "profile_emoji", "TEXT DEFAULT ''"),
+            ("users", "custom_emoji_id", "TEXT DEFAULT ''"),
+            ("users", "profile_sticker_id", "TEXT DEFAULT ''"),
+            ("users", "is_verified", "INTEGER DEFAULT 0"),
+            ("users", "verified_at", "TEXT DEFAULT ''"),
+            ("listings", "promoted_until", "TEXT DEFAULT ''"),
+            ("listings", "promotion_charge_id", "TEXT DEFAULT ''"),
+            ("users", "notify_enabled", "INTEGER DEFAULT 1"),
         ]:
             cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
@@ -598,8 +743,13 @@ class Database:
         sales = self.one(
             "SELECT COALESCE(SUM(author_amount_stars),0) AS n, COUNT(*) AS c "
             "FROM purchases WHERE author_id = ?", (user_id,))
+        escrow_hold = self.one(
+            "SELECT COALESCE(SUM(seller_amount_stars),0) AS n "
+            "FROM escrow_deals WHERE seller_id = ? AND status IN "
+            "('held','delivered','confirmed','disputed')", (user_id,))
         return {"available_stars": available,
                 "hold_stars": int((hold or {}).get("n") or 0),
+                "escrow_hold_stars": int((escrow_hold or {}).get("n") or 0),
                 "total_earned_stars": int((earned or {}).get("n") or 0),
                 "sales_income_stars": int((sales or {}).get("n") or 0),
                 "sales_count": int((sales or {}).get("c") or 0)}
@@ -646,6 +796,8 @@ class Database:
                "LEFT JOIN cities c ON c.id = l.city_id LEFT JOIN regions rg ON rg.id = l.region_id "
                "JOIN categories cat ON cat.id = l.category_id "
                "JOIN users u ON u.id = l.author_id WHERE l.status = ?")
+        if status == "approved":
+            sql += " AND COALESCE(l.taken_at, '') = ''"
         params: list = [status]
         if city_id is not None:
             sql += " AND l.city_id = ?"
@@ -680,7 +832,10 @@ class Database:
             "u.instagram AS author_instagram, u.tiktok AS author_tiktok, "
             "u.youtube AS author_youtube, "
             "u.telegram_channel AS author_telegram_channel, "
-            "u.website AS author_website "
+            "u.website AS author_website, "
+            "COALESCE(u.is_verified, 0) AS author_verified, "
+            "COALESCE(u.profile_emoji, '') AS author_profile_emoji, "
+            "COALESCE(u.custom_emoji_id, '') AS author_custom_emoji_id "
             "FROM listings l JOIN countries co ON co.id = l.country_id "
             "LEFT JOIN cities c ON c.id = l.city_id LEFT JOIN regions rg ON rg.id = l.region_id "
             "JOIN categories cat ON cat.id = l.category_id "
@@ -701,6 +856,8 @@ class Database:
         "moderation_reason", "expedited_at", "expedited_paid_stars",
         "region_id", "locality_name", "best_time", "difficulty",
         "access_status", "is_verified", "verified_at", "visibility", "views_count",
+        "is_free", "latitude", "longitude", "taken_at", "taken_by_id",
+        "is_escrow", "secret_text", "secret_photo", "secret_release",
     }
 
     def create_listing(self, **fields) -> int:
@@ -722,6 +879,751 @@ class Database:
         return self.execute(
             f"INSERT INTO listings ({columns}) VALUES ({marks})", tuple(fields.values())
         )
+
+    # ------------------------------------------------------ free giveaways
+    def create_free_claim(self, listing_id: int,
+                          claimer_id: int) -> tuple[dict | None, str]:
+        """'Забрать' a free listing. Returns (claim, error). Idempotent
+        per claimer; personal contacts are never exchanged here."""
+        with self.transaction():
+            listing = self.listing(listing_id)
+            if not listing or listing["status"] != "approved" \
+                    or not listing.get("is_free"):
+                return None, "Объявление недоступно или не бесплатное."
+            if listing.get("taken_at"):
+                return None, "Уже забрали 🎁"
+            if listing["author_id"] == claimer_id:
+                return None, "Это ваше собственное объявление."
+            existing = self.one(
+                "SELECT * FROM free_claims WHERE listing_id = ? "
+                "AND claimer_id = ?", (listing_id, claimer_id))
+            if existing:
+                return existing, ""
+            claim_id = self.execute(
+                "INSERT INTO free_claims (listing_id, claimer_id, created_at) "
+                "VALUES (?,?,?)", (listing_id, claimer_id, now_iso()))
+            return self.one("SELECT * FROM free_claims WHERE id = ?",
+                            (claim_id,)), ""
+
+    def free_claim(self, claim_id: int) -> dict | None:
+        return self.one(
+            "SELECT fc.*, l.title AS listing_title, l.author_id AS seller_id, "
+            "su.telegram_id AS seller_telegram_id, "
+            "cu.telegram_id AS claimer_telegram_id "
+            "FROM free_claims fc JOIN listings l ON l.id = fc.listing_id "
+            "JOIN users su ON su.id = l.author_id "
+            "JOIN users cu ON cu.id = fc.claimer_id WHERE fc.id = ?",
+            (claim_id,))
+
+    def mark_listing_taken(self, listing_id: int, seller_id: int,
+                           taken_by_id: int | None = None) -> bool:
+        """Seller marks a free item as taken; it leaves catalog/nearby."""
+        with self.transaction():
+            listing = self.listing(listing_id)
+            if not listing or listing["author_id"] != seller_id \
+                    or listing.get("taken_at"):
+                return False
+            self.execute(
+                "UPDATE listings SET taken_at = ?, taken_by_id = ?, "
+                "status = 'hidden' WHERE id = ?",
+                (now_iso(), taken_by_id, listing_id))
+            self.execute(
+                "UPDATE free_claims SET status = CASE WHEN claimer_id = ? "
+                "THEN 'taken' ELSE 'closed' END WHERE listing_id = ?",
+                (taken_by_id or -1, listing_id))
+            return True
+
+    # ------------------------------------------------------------ escrow
+    def _ledger_once(self, user_id: int, type_: str, amount: int,
+                     description: str, key: str) -> None:
+        self.execute(
+            "INSERT OR IGNORE INTO ledger (user_id, type, amount_stars, "
+            "description, created_at, idempotency_key) VALUES (?,?,?,?,?,?)",
+            (user_id, type_, int(amount), description, now_iso(), key))
+
+    def create_escrow_deal(self, *, listing: dict, buyer_id: int,
+                           amount_stars: int, commission: int,
+                           seller_amount: int) -> dict:
+        if amount_stars < 1 or commission + seller_amount != amount_stars:
+            raise ValueError("escrow amounts do not add up")
+        with self.transaction():
+            self.execute(
+                "UPDATE escrow_deals SET status = 'cancelled', updated_at = ? "
+                "WHERE buyer_id = ? AND listing_id = ? "
+                "AND status = 'pending_payment'",
+                (now_iso(), buyer_id, listing["id"]))
+            deal_id = self.execute(
+                "INSERT INTO escrow_deals (listing_id, buyer_id, seller_id, "
+                "amount_stars, commission_stars, seller_amount_stars, "
+                "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (listing["id"], buyer_id, listing["author_id"], amount_stars,
+                 commission, seller_amount, now_iso(), now_iso()))
+            return self.escrow_deal(deal_id)
+
+    def escrow_deal(self, deal_id: int) -> dict | None:
+        return self.one(
+            "SELECT d.*, l.title AS listing_title, "
+            "bu.telegram_id AS buyer_telegram_id, "
+            "su.telegram_id AS seller_telegram_id "
+            "FROM escrow_deals d JOIN listings l ON l.id = d.listing_id "
+            "JOIN users bu ON bu.id = d.buyer_id "
+            "JOIN users su ON su.id = d.seller_id WHERE d.id = ?",
+            (deal_id,))
+
+    def escrow_deals(self, status: str | None = None) -> list[dict]:
+        sql = ("SELECT d.*, l.title AS listing_title, "
+               "bu.username AS buyer_username, su.username AS seller_username "
+               "FROM escrow_deals d JOIN listings l ON l.id = d.listing_id "
+               "JOIN users bu ON bu.id = d.buyer_id "
+               "JOIN users su ON su.id = d.seller_id")
+        params: tuple = ()
+        if status:
+            sql += " WHERE d.status = ?"
+            params = (status,)
+        return self.query(sql + " ORDER BY d.id DESC", params)
+
+    def mark_escrow_paid(self, deal_id: int, charge_id: str) -> tuple[dict | None, bool]:
+        """Payment lands on the bot balance; seller is NOT credited yet.
+        Hold is internal accounting (0-Star ledger markers). Idempotent."""
+        with self.transaction():
+            deal = self.escrow_deal(deal_id)
+            if not deal:
+                return None, False
+            if deal["status"] != "pending_payment":
+                return deal, False
+            self.execute(
+                "UPDATE escrow_deals SET status = 'held', paid_at = ?, "
+                "telegram_payment_charge_id = ?, updated_at = ? WHERE id = ?",
+                (now_iso(), charge_id, now_iso(), deal_id))
+            for user_id, who in ((deal["buyer_id"], "buyer"),
+                                 (deal["seller_id"], "seller")):
+                self._ledger_once(
+                    user_id, "escrow_hold", 0,
+                    f"🔒 Эскроу №{deal_id}: {deal['amount_stars']} ⭐ на "
+                    f"холде площадки до подтверждения",
+                    f"escrow_hold:{deal_id}:{who}")
+            return self.escrow_deal(deal_id), True
+
+    def escrow_transition(self, deal_id: int, *, from_statuses: tuple,
+                          to_status: str, fields: dict | None = None) -> bool:
+        sets = ["status = ?", "updated_at = ?"]
+        params: list = [to_status, now_iso()]
+        for key, value in (fields or {}).items():
+            if key not in ("delivered_at", "confirmed_at", "release_at",
+                           "dispute_by_id", "dispute_reason",
+                           "admin_decision", "secret_delivered"):
+                raise ValueError("bad escrow field")
+            sets.append(f"{key} = ?")
+            params.append(value)
+        marks = ",".join("?" for _ in from_statuses)
+        params += [deal_id, *from_statuses]
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE escrow_deals SET {', '.join(sets)} "
+                f"WHERE id = ? AND status IN ({marks})", tuple(params))
+            if self._tx_depth == 0:
+                self.conn.commit()
+            return cur.rowcount > 0
+
+    def release_escrow(self, deal_id: int,
+                       seller_credit: int | None = None) -> tuple[dict | None, bool]:
+        """Credit the seller (minus commission, booked at deal creation).
+        Idempotent: only from held/delivered/confirmed/disputed."""
+        with self.transaction():
+            deal = self.escrow_deal(deal_id)
+            if not deal or deal["status"] in (
+                    "released", "refunded", "split", "cancelled",
+                    "pending_payment"):
+                return deal, False
+            credit = (deal["seller_amount_stars"] if seller_credit is None
+                      else max(0, int(seller_credit)))
+            status = "released" if seller_credit is None else "split"
+            self.execute(
+                "UPDATE escrow_deals SET status = ?, updated_at = ? "
+                "WHERE id = ?", (status, now_iso(), deal_id))
+            self._ledger_once(
+                deal["seller_id"], "escrow_release", credit,
+                f"🔓 Эскроу №{deal_id} освобождён: {credit} ⭐ "
+                f"(комиссия площадки {deal['commission_stars']} ⭐)",
+                f"escrow_release:{deal_id}")
+            return self.escrow_deal(deal_id), True
+
+    def refund_escrow(self, deal_id: int, *, compensation: bool,
+                      decision: str = "refund") -> tuple[dict | None, bool]:
+        """Refund buyer. compensation=True credits internal balance when
+        Telegram refundStarPayment is unavailable/failed."""
+        with self.transaction():
+            deal = self.escrow_deal(deal_id)
+            if not deal or deal["status"] in (
+                    "released", "refunded", "split", "cancelled",
+                    "pending_payment"):
+                return deal, False
+            self.execute(
+                "UPDATE escrow_deals SET status = 'refunded', "
+                "admin_decision = ?, updated_at = ? WHERE id = ?",
+                (decision, now_iso(), deal_id))
+            self._ledger_once(
+                deal["buyer_id"],
+                "escrow_refund_compensation" if compensation
+                else "escrow_refund",
+                deal["amount_stars"] if compensation else 0,
+                f"↩️ Эскроу №{deal_id}: возврат {deal['amount_stars']} ⭐"
+                + (" на внутренний баланс" if compensation
+                   else " через Telegram"),
+                f"escrow_refund:{deal_id}")
+            return self.escrow_deal(deal_id), True
+
+    def split_escrow(self, deal_id: int, seller_percent: int,
+                     *, compensation: bool = True) -> tuple[dict | None, bool, int, int]:
+        """Admin split: seller_percent of seller amount to seller, rest
+        (minus proportional commission) back to buyer."""
+        seller_percent = min(100, max(0, int(seller_percent)))
+        with self.transaction():
+            deal = self.escrow_deal(deal_id)
+            if not deal or deal["status"] != "disputed":
+                return deal, False, 0, 0
+            seller_credit = round(
+                deal["seller_amount_stars"] * seller_percent / 100)
+            commission_share = round(
+                deal["commission_stars"] * seller_percent / 100)
+            buyer_back = max(
+                0, deal["amount_stars"] - seller_credit - commission_share)
+            self.execute(
+                "UPDATE escrow_deals SET admin_decision = ?, updated_at = ? "
+                "WHERE id = ?",
+                (f"split:{seller_percent}", now_iso(), deal_id))
+            _deal, done = self.release_escrow(deal_id, seller_credit)
+            if done and buyer_back:
+                self._ledger_once(
+                    deal["buyer_id"], "escrow_refund_compensation",
+                    buyer_back if compensation else 0,
+                    f"↩️ Эскроу №{deal_id}: частичный возврат "
+                    f"{buyer_back} ⭐ по решению админа",
+                    f"escrow_split_refund:{deal_id}")
+            return self.escrow_deal(deal_id), done, seller_credit, buyer_back
+
+    def due_escrow_releases(self, now: datetime | None = None,
+                            auto_confirm_hours: float = 72) -> list[dict]:
+        """Confirmed deals past release_at + delivered deals the buyer
+        never confirmed within auto_confirm_hours (0 disables the latter)."""
+        now = now or datetime.now(timezone.utc)
+        rows = self.query(
+            "SELECT * FROM escrow_deals WHERE status IN "
+            "('confirmed', 'delivered') ORDER BY id")
+        due = []
+        for row in rows:
+            try:
+                if row["status"] == "confirmed" and row.get("release_at"):
+                    when = datetime.fromisoformat(row["release_at"])
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    if when <= now:
+                        due.append(row)
+                elif row["status"] == "delivered" and auto_confirm_hours > 0 \
+                        and row.get("delivered_at"):
+                    when = datetime.fromisoformat(row["delivered_at"])
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    if when + timedelta(hours=auto_confirm_hours) <= now:
+                        due.append(row)
+            except ValueError:
+                continue
+        return due
+
+    # -------------------------------------- verification, reports, top
+    def create_verification_request(self, user_id: int, about: str,
+                                    socials: str, docs_links: str,
+                                    price_stars: int) -> dict:
+        status = "pending_payment" if price_stars > 0 else "pending_review"
+        with self.transaction():
+            self.execute(
+                "UPDATE verification_requests SET status = 'cancelled' "
+                "WHERE user_id = ? AND status IN "
+                "('pending_payment', 'pending_review')", (user_id,))
+            request_id = self.execute(
+                "INSERT INTO verification_requests (user_id, about, "
+                "socials, docs_links, price_stars, status, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (user_id, about[:2000], socials[:1000],
+                 docs_links[:2000], int(price_stars), status, now_iso()))
+        return self.verification_request(request_id)
+
+    def verification_request(self, request_id: int) -> dict | None:
+        return self.one(
+            "SELECT v.*, u.telegram_id AS user_telegram_id, "
+            "u.username AS user_username FROM verification_requests v "
+            "JOIN users u ON u.id = v.user_id WHERE v.id = ?",
+            (request_id,))
+
+    def verification_requests(self, status: str | None = None) -> list[dict]:
+        sql = ("SELECT v.*, u.telegram_id AS user_telegram_id, "
+               "u.username AS user_username FROM verification_requests v "
+               "JOIN users u ON u.id = v.user_id ")
+        if status:
+            return self.query(sql + "WHERE v.status = ? ORDER BY v.id DESC",
+                              (status,))
+        return self.query(sql + "ORDER BY v.id DESC")
+
+    def latest_verification_request(self, user_id: int) -> dict | None:
+        return self.one(
+            "SELECT * FROM verification_requests WHERE user_id = ? "
+            "ORDER BY id DESC LIMIT 1", (user_id,))
+
+    def mark_verification_paid(self, request_id: int,
+                               charge_id: str) -> bool:
+        with self.transaction():
+            existing = self.one(
+                "SELECT id FROM verification_requests WHERE charge_id = ?",
+                (charge_id,))
+            if existing:
+                return existing["id"] == request_id
+            with self._lock:
+                cur = self.conn.execute(
+                    "UPDATE verification_requests SET "
+                    "status = 'pending_review', charge_id = ? "
+                    "WHERE id = ? AND status = 'pending_payment'",
+                    (charge_id, request_id))
+                return cur.rowcount > 0
+
+    def decide_verification(self, request_id: int, approve: bool,
+                            note: str = "") -> dict | None:
+        with self.transaction():
+            request = self.verification_request(request_id)
+            if not request or request["status"] != "pending_review":
+                return None
+            self.execute(
+                "UPDATE verification_requests SET status = ?, "
+                "decision_note = ?, decided_at = ? WHERE id = ?",
+                ("approved" if approve else "rejected", note[:500],
+                 now_iso(), request_id))
+            if approve:
+                self.execute(
+                    "UPDATE users SET is_verified = 1, verified_at = ? "
+                    "WHERE id = ?", (now_iso(), request["user_id"]))
+            return self.verification_request(request_id)
+
+    def create_report(self, reporter_id: int, target_type: str,
+                      target_id: int, target_user_id: int | None,
+                      category: str, priority: int, text: str) -> dict:
+        report_id = self.execute(
+            "INSERT INTO reports (reporter_id, target_type, target_id, "
+            "target_user_id, category, priority, text, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (reporter_id, target_type, int(target_id or 0),
+             target_user_id, category, int(priority), text[:2000],
+             now_iso()))
+        return self.report(report_id)
+
+    def report(self, report_id: int) -> dict | None:
+        return self.one(
+            "SELECT r.*, u.telegram_id AS reporter_telegram_id, "
+            "t.telegram_id AS target_telegram_id FROM reports r "
+            "JOIN users u ON u.id = r.reporter_id "
+            "LEFT JOIN users t ON t.id = r.target_user_id WHERE r.id = ?",
+            (report_id,))
+
+    def reports(self, status: str | None = "open") -> list[dict]:
+        sql = ("SELECT r.*, u.telegram_id AS reporter_telegram_id, "
+               "t.telegram_id AS target_telegram_id FROM reports r "
+               "JOIN users u ON u.id = r.reporter_id "
+               "LEFT JOIN users t ON t.id = r.target_user_id ")
+        if status:
+            return self.query(
+                sql + "WHERE r.status = ? ORDER BY r.priority ASC, "
+                "r.created_at ASC, r.id ASC", (status,))
+        return self.query(
+            sql + "ORDER BY CASE WHEN r.status = 'open' THEN 0 ELSE 1 END, "
+            "r.priority ASC, r.created_at ASC, r.id ASC")
+
+    def decide_report(self, report_id: int, decision: str) -> dict | None:
+        with self.transaction():
+            report = self.report(report_id)
+            if not report or report["status"] != "open":
+                return None
+            self.execute(
+                "UPDATE reports SET status = 'resolved', decision = ?, "
+                "decided_at = ? WHERE id = ?",
+                (decision[:500], now_iso(), report_id))
+            return self.report(report_id)
+
+    def top_listings(self, shop_id: int | None, limit: int = 10) -> list[dict]:
+        """Promoted first, then sales, rating, views. No coordinates."""
+        rows = self.query(
+            "SELECT l.id, l.title, l.price_stars, l.price_amount, "
+            "l.price_currency, l.product_type, l.is_free, l.is_escrow, "
+            "l.district, l.views_count, l.promoted_until, l.author_id, "
+            "c.name AS city_name, "
+            "(SELECT COUNT(*) FROM purchases p WHERE p.listing_id = l.id) "
+            "AS sales_count, "
+            "(SELECT COALESCE(AVG(r.rating), 0) FROM reviews r "
+            "WHERE r.listing_id = l.id) AS avg_rating, "
+            "(SELECT COUNT(*) FROM reviews r WHERE r.listing_id = l.id) "
+            "AS reviews_count, "
+            "COALESCE(u.is_verified, 0) AS author_verified "
+            "FROM listings l LEFT JOIN cities c ON c.id = l.city_id "
+            "LEFT JOIN users u ON u.id = l.author_id "
+            "WHERE l.status = 'approved' "
+            "AND COALESCE(l.taken_at, '') = '' "
+            "AND (l.shop_id IS ? OR l.shop_id = ?) "
+            "ORDER BY CASE WHEN COALESCE(l.promoted_until, '') > ? "
+            "THEN 0 ELSE 1 END, sales_count DESC, avg_rating DESC, "
+            "l.views_count DESC, l.id DESC LIMIT ?",
+            (shop_id, shop_id, now_iso(), int(limit)))
+        return rows
+
+    def mark_listing_promoted(self, listing_id: int, until_iso: str,
+                              charge_id: str) -> bool:
+        with self.transaction():
+            existing = self.one(
+                "SELECT id FROM listings WHERE promotion_charge_id = ?",
+                (charge_id,))
+            if existing:
+                return existing["id"] == listing_id
+            with self._lock:
+                cur = self.conn.execute(
+                    "UPDATE listings SET promoted_until = ?, "
+                    "promotion_charge_id = ? WHERE id = ?",
+                    (until_iso, charge_id, listing_id))
+                return cur.rowcount > 0
+
+    # ------------------------------- favorites, search, offers, holds
+    def toggle_favorite(self, user_id: int, listing_id: int) -> bool:
+        with self.transaction():
+            existing = self.one(
+                "SELECT 1 AS x FROM favorites WHERE user_id = ? "
+                "AND listing_id = ?", (user_id, listing_id))
+            if existing:
+                self.execute(
+                    "DELETE FROM favorites WHERE user_id = ? "
+                    "AND listing_id = ?", (user_id, listing_id))
+                return False
+            listing = self.listing(listing_id)
+            self.execute(
+                "INSERT INTO favorites (user_id, listing_id, "
+                "price_stars_at_add, created_at) VALUES (?,?,?,?)",
+                (user_id, listing_id,
+                 int(listing["price_stars"]) if listing else 0, now_iso()))
+            return True
+
+    def is_favorite(self, user_id: int, listing_id: int) -> bool:
+        return bool(self.one(
+            "SELECT 1 AS x FROM favorites WHERE user_id = ? "
+            "AND listing_id = ?", (user_id, listing_id)))
+
+    def favorites_of(self, user_id: int) -> list[dict]:
+        return self.query(
+            "SELECT l.id, l.title, l.price_stars, l.price_amount, "
+            "l.price_currency, l.product_type, l.is_free, l.is_escrow, "
+            "l.district, f.price_stars_at_add FROM favorites f "
+            "JOIN listings l ON l.id = f.listing_id "
+            "WHERE f.user_id = ? AND l.status = 'approved' "
+            "ORDER BY f.created_at DESC", (user_id,))
+
+    def favorite_users(self, listing_id: int) -> list[dict]:
+        return self.query(
+            "SELECT u.id, u.telegram_id, f.price_stars_at_add "
+            "FROM favorites f JOIN users u ON u.id = f.user_id "
+            "WHERE f.listing_id = ? AND COALESCE(u.notify_enabled,1) = 1",
+            (listing_id,))
+
+    def add_saved_search(self, user_id: int, city_id=None,
+                         category_id=None, keyword: str = "") -> int:
+        return self.execute(
+            "INSERT INTO saved_searches (user_id, city_id, category_id, "
+            "keyword, created_at) VALUES (?,?,?,?,?)",
+            (user_id, city_id, category_id, keyword[:80], now_iso()))
+
+    def saved_searches_of(self, user_id: int) -> list[dict]:
+        return self.query(
+            "SELECT s.*, c.name AS city_name, cat.name AS category_name "
+            "FROM saved_searches s LEFT JOIN cities c ON c.id = s.city_id "
+            "LEFT JOIN categories cat ON cat.id = s.category_id "
+            "WHERE s.user_id = ? ORDER BY s.id DESC", (user_id,))
+
+    def delete_saved_search(self, search_id: int, user_id: int) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM saved_searches WHERE id = ? AND user_id = ?",
+                (search_id, user_id))
+            if self._tx_depth == 0:
+                self.conn.commit()
+            return cur.rowcount > 0
+
+    def saved_search_matches(self, listing: dict) -> list[dict]:
+        rows = self.query(
+            "SELECT s.*, u.telegram_id FROM saved_searches s "
+            "JOIN users u ON u.id = s.user_id "
+            "WHERE COALESCE(u.notify_enabled,1) = 1 AND s.user_id != ?",
+            (listing["author_id"],))
+        matches = []
+        haystack = f"{listing.get('title') or ''} " \
+                   f"{listing.get('description') or ''}".lower()
+        for row in rows:
+            if row.get("city_id") and row["city_id"] != listing.get("city_id"):
+                continue
+            if row.get("category_id") and \
+                    row["category_id"] != listing.get("category_id"):
+                continue
+            if row.get("keyword") and \
+                    row["keyword"].lower() not in haystack:
+                continue
+            matches.append(row)
+        return matches
+
+    def toggle_subscription(self, subscriber_id: int,
+                            author_id: int) -> bool:
+        with self.transaction():
+            existing = self.one(
+                "SELECT 1 AS x FROM author_subscriptions "
+                "WHERE subscriber_id = ? AND author_id = ?",
+                (subscriber_id, author_id))
+            if existing:
+                self.execute(
+                    "DELETE FROM author_subscriptions "
+                    "WHERE subscriber_id = ? AND author_id = ?",
+                    (subscriber_id, author_id))
+                return False
+            self.execute(
+                "INSERT INTO author_subscriptions (subscriber_id, "
+                "author_id, created_at) VALUES (?,?,?)",
+                (subscriber_id, author_id, now_iso()))
+            return True
+
+    def is_subscribed(self, subscriber_id: int, author_id: int) -> bool:
+        return bool(self.one(
+            "SELECT 1 AS x FROM author_subscriptions "
+            "WHERE subscriber_id = ? AND author_id = ?",
+            (subscriber_id, author_id)))
+
+    def subscribers_of(self, author_id: int) -> list[dict]:
+        return self.query(
+            "SELECT u.id, u.telegram_id FROM author_subscriptions s "
+            "JOIN users u ON u.id = s.subscriber_id "
+            "WHERE s.author_id = ? AND COALESCE(u.notify_enabled,1) = 1",
+            (author_id,))
+
+    def create_offer(self, listing_id: int, buyer_id: int,
+                     amount_stars: int, ttl_hours: int = 48) -> dict:
+        expires = (datetime.now(timezone.utc)
+                   + timedelta(hours=ttl_hours)).isoformat()
+        with self.transaction():
+            self.execute(
+                "UPDATE offers SET status = 'cancelled' "
+                "WHERE listing_id = ? AND buyer_id = ? "
+                "AND status = 'pending'", (listing_id, buyer_id))
+            offer_id = self.execute(
+                "INSERT INTO offers (listing_id, buyer_id, amount_stars, "
+                "expires_at, created_at) VALUES (?,?,?,?,?)",
+                (listing_id, buyer_id, int(amount_stars), expires,
+                 now_iso()))
+        return self.offer(offer_id)
+
+    def offer(self, offer_id: int) -> dict | None:
+        return self.one(
+            "SELECT o.*, l.title AS listing_title, l.author_id, "
+            "b.telegram_id AS buyer_telegram_id, "
+            "s.telegram_id AS seller_telegram_id FROM offers o "
+            "JOIN listings l ON l.id = o.listing_id "
+            "JOIN users b ON b.id = o.buyer_id "
+            "JOIN users s ON s.id = l.author_id WHERE o.id = ?",
+            (offer_id,))
+
+    def decide_offer(self, offer_id: int, status: str,
+                     counter_stars: int = 0,
+                     order_id: int | None = None) -> dict | None:
+        with self.transaction():
+            offer = self.offer(offer_id)
+            if not offer or offer["status"] != "pending":
+                return None
+            if offer.get("expires_at") and offer["expires_at"] < now_iso():
+                self.execute(
+                    "UPDATE offers SET status = 'expired' WHERE id = ?",
+                    (offer_id,))
+                return None
+            self.execute(
+                "UPDATE offers SET status = ?, counter_stars = ?, "
+                "order_id = ?, decided_at = ? WHERE id = ?",
+                (status, int(counter_stars), order_id, now_iso(),
+                 offer_id))
+            return self.offer(offer_id)
+
+    def create_hold(self, listing_id: int, user_id: int,
+                    hours: int = 48) -> dict | None:
+        expires = (datetime.now(timezone.utc)
+                   + timedelta(hours=hours)).isoformat()
+        with self.transaction():
+            self.execute(
+                "UPDATE listing_holds SET status = 'expired' "
+                "WHERE listing_id = ? AND status = 'active' "
+                "AND expires_at < ?", (listing_id, now_iso()))
+            active = self.one(
+                "SELECT * FROM listing_holds WHERE listing_id = ? "
+                "AND status = 'active'", (listing_id,))
+            if active:
+                return active if active["user_id"] == user_id else None
+            hold_id = self.execute(
+                "INSERT INTO listing_holds (listing_id, user_id, "
+                "expires_at, created_at) VALUES (?,?,?,?)",
+                (listing_id, user_id, expires, now_iso()))
+            return self.one("SELECT * FROM listing_holds WHERE id = ?",
+                            (hold_id,))
+
+    def active_hold(self, listing_id: int) -> dict | None:
+        return self.one(
+            "SELECT * FROM listing_holds WHERE listing_id = ? "
+            "AND status = 'active' AND expires_at > ?",
+            (listing_id, now_iso()))
+
+    def similar_listings(self, listing: dict, limit: int = 3) -> list[dict]:
+        return self.query(
+            "SELECT l.id, l.title, l.price_stars, l.price_amount, "
+            "l.price_currency, l.product_type, l.is_free, l.is_escrow, "
+            "l.district FROM listings l WHERE l.status = 'approved' "
+            "AND COALESCE(l.taken_at, '') = '' AND l.id != ? "
+            "AND (l.category_id = ? OR l.city_id = ?) "
+            "ORDER BY CASE WHEN l.category_id = ? AND l.city_id = ? "
+            "THEN 0 WHEN l.category_id = ? THEN 1 ELSE 2 END, "
+            "l.views_count DESC LIMIT ?",
+            (listing["id"], listing.get("category_id"),
+             listing.get("city_id"), listing.get("category_id"),
+             listing.get("city_id"), listing.get("category_id"),
+             int(limit)))
+
+    def trust_badges(self, user_id: int) -> dict:
+        sales = self.one(
+            "SELECT COUNT(*) AS n FROM purchases p "
+            "JOIN listings l ON l.id = p.listing_id "
+            "WHERE l.author_id = ?", (user_id,))["n"]
+        escrow = self.query(
+            "SELECT status, COUNT(*) AS n FROM escrow_deals "
+            "WHERE seller_id = ? GROUP BY status", (user_id,))
+        released = sum(r["n"] for r in escrow
+                       if r["status"] in ("released", "split"))
+        finished = sum(r["n"] for r in escrow if r["status"] in
+                       ("released", "split", "refunded"))
+        success_percent = (round(100 * released / finished)
+                           if finished else None)
+        # Average first-reply time in relay dialogs (hours), approx.
+        rows = self.query(
+            "SELECT c.id, c.created_at, "
+            "(SELECT MIN(m.created_at) FROM relay_messages m "
+            "WHERE m.conversation_id = c.id AND m.sender_id = ?) "
+            "AS first_reply FROM conversations c "
+            "WHERE c.user_b_id = ? OR c.user_a_id = ?",
+            (user_id, user_id, user_id))
+        deltas = []
+        for row in rows:
+            if not row.get("first_reply"):
+                continue
+            try:
+                start = datetime.fromisoformat(row["created_at"])
+                reply = datetime.fromisoformat(row["first_reply"])
+            except ValueError:
+                continue
+            hours = (reply - start).total_seconds() / 3600
+            if 0 <= hours <= 24 * 30:
+                deltas.append(hours)
+        avg_reply_hours = (round(sum(deltas) / len(deltas), 1)
+                           if deltas else None)
+        badges = []
+        if sales >= 10:
+            badges.append("🏅 Топ-продавец")
+        if avg_reply_hours is not None and avg_reply_hours <= 3:
+            badges.append("⚡ Быстрый ответ")
+        if success_percent is not None and success_percent >= 90 \
+                and finished >= 3:
+            badges.append("🤝 Надёжный продавец")
+        return {"sales": sales, "success_percent": success_percent,
+                "avg_reply_hours": avg_reply_hours, "badges": badges}
+
+    # ------------------------------------------- custom socials & relay
+    def add_custom_social(self, user_id: int, name: str, url: str) -> int:
+        return self.execute(
+            "INSERT INTO user_custom_socials (user_id, name, url, "
+            "created_at) VALUES (?,?,?,?)",
+            (user_id, name[:40], url[:500], now_iso()))
+
+    def custom_socials(self, user_id: int) -> list[dict]:
+        return self.query(
+            "SELECT * FROM user_custom_socials WHERE user_id = ? "
+            "ORDER BY id", (user_id,))
+
+    def delete_custom_social(self, social_id: int, user_id: int) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM user_custom_socials WHERE id = ? AND user_id = ?",
+                (social_id, user_id))
+            if self._tx_depth == 0:
+                self.conn.commit()
+            return cur.rowcount > 0
+
+    def is_blocked_between(self, first_id: int, second_id: int) -> bool:
+        return bool(self.one(
+            "SELECT 1 AS x FROM user_blocks WHERE "
+            "(blocker_id = ? AND blocked_id = ?) OR "
+            "(blocker_id = ? AND blocked_id = ?)",
+            (first_id, second_id, second_id, first_id)))
+
+    def block_user(self, blocker_id: int, blocked_id: int) -> None:
+        self.execute(
+            "INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id, "
+            "created_at) VALUES (?,?,?)",
+            (blocker_id, blocked_id, now_iso()))
+
+    def get_or_create_conversation(self, first_id: int, second_id: int,
+                                   listing_id: int | None = None) -> dict:
+        a, b = sorted((first_id, second_id))
+        existing = self.one(
+            "SELECT * FROM conversations WHERE user_a_id = ? "
+            "AND user_b_id = ? AND listing_id IS ?",
+            (a, b, listing_id))
+        if existing:
+            return existing
+        conv_id = self.execute(
+            "INSERT INTO conversations (user_a_id, user_b_id, listing_id, "
+            "created_at, last_at) VALUES (?,?,?,?,?)",
+            (a, b, listing_id, now_iso(), now_iso()))
+        return self.one("SELECT * FROM conversations WHERE id = ?",
+                        (conv_id,))
+
+    def conversation(self, conversation_id: int) -> dict | None:
+        return self.one(
+            "SELECT c.*, l.title AS listing_title, "
+            "ua.telegram_id AS user_a_telegram_id, "
+            "ub.telegram_id AS user_b_telegram_id "
+            "FROM conversations c LEFT JOIN listings l ON l.id = c.listing_id "
+            "JOIN users ua ON ua.id = c.user_a_id "
+            "JOIN users ub ON ub.id = c.user_b_id WHERE c.id = ?",
+            (conversation_id,))
+
+    def conversations_of(self, user_id: int) -> list[dict]:
+        return self.query(
+            "SELECT c.*, l.title AS listing_title, "
+            "(SELECT text FROM relay_messages m WHERE "
+            " m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) "
+            "AS last_text FROM conversations c "
+            "LEFT JOIN listings l ON l.id = c.listing_id "
+            "WHERE c.user_a_id = ? OR c.user_b_id = ? "
+            "ORDER BY c.last_at DESC", (user_id, user_id))
+
+    def relay_messages(self, conversation_id: int,
+                       limit: int = 20) -> list[dict]:
+        rows = self.query(
+            "SELECT * FROM relay_messages WHERE conversation_id = ? "
+            "ORDER BY id DESC LIMIT ?", (conversation_id, limit))
+        return list(reversed(rows))
+
+    def add_relay_message(self, conversation_id: int, sender_id: int,
+                          text: str) -> int:
+        with self.transaction():
+            message_id = self.execute(
+                "INSERT INTO relay_messages (conversation_id, sender_id, "
+                "text, created_at) VALUES (?,?,?,?)",
+                (conversation_id, sender_id, text[:2000], now_iso()))
+            self.execute(
+                "UPDATE conversations SET last_at = ? WHERE id = ?",
+                (now_iso(), conversation_id))
+            return message_id
 
     # ---------------------------------------------------------- moderation
     def set_user_instagram(self, user_id: int, instagram: str) -> None:

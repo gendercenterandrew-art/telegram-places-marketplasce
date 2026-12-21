@@ -68,7 +68,7 @@ class PromoTest(unittest.TestCase):
         self.assertEqual(active, set())
         # History is preserved in the table for the admin panel.
         self.assertEqual(
-            len(self.db.query("SELECT * FROM campaigns")), 5)
+            len(self.db.query("SELECT * FROM campaigns")), 6)
 
     # ----------------------------------------------------------- snapshot
     def test_new_year_snapshot_10_percent_idempotent(self):

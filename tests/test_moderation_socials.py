@@ -230,9 +230,13 @@ class ModerationTest(unittest.TestCase):
         self.db.moderate_listing(lid, status="approved")
         self.bot.show_listing(2002, lid, self.db.upsert_user(2002, "b", "B"))
         _chat, caption, markup = self.api.messages[-1]
-        self.assertIn("@my.places", caption)
+        # Law: contact with the author only through the bot — no direct
+        # social links / username on the card, relay button instead.
+        self.assertNotIn("@my.places", caption)
         buttons = [b for row in markup["inline_keyboard"] for b in row]
-        self.assertTrue(any(b.get("url") == "https://instagram.com/my.places"
+        self.assertFalse(any("instagram.com" in (b.get("url") or "")
+                             for b in buttons))
+        self.assertTrue(any("Написать автору" in b["text"]
                             for b in buttons))
 
     def test_affiliate_section_default_off_and_instructions(self):

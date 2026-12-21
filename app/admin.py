@@ -84,7 +84,9 @@ class AdminApp:
                 ("/withdrawals", "Выводы"), ("/reviews", "Отзывы"),
                 ("/shops", "Магазины"), ("/managed-bots", "Персональные боты"),
                 ("/partnerships", "🤝 Сотрудничество"),
-                ("/support", "🆘 Поддержка"),
+                ("/support", "🆘 Поддержка"), ("/escrow", "🔒 Эскроу"),
+                ("/verification", "✅ Верификация"),
+                ("/reports", "⚠️ Жалобы"),
             ]
         )
         body = re.sub(
@@ -167,6 +169,27 @@ class AdminApp:
         ("affiliate_enabled", "⭐ Telegram Affiliate Program включена владельцем (1/0)", "0"),
         ("affiliate_percent", "⭐ Affiliate: комиссия, % (0 = выключено; потом только повышать!)", "0"),
         ("affiliate_duration_months", "⭐ Affiliate: срок, месяцев (0 = не задан)", "0"),
+        ("escrow_release_hours",
+         "🔒 Эскроу: часы после подтверждения до освобождения (0 = сразу)", "24"),
+        ("escrow_auto_confirm_hours",
+         "🔒 Эскроу: авто-освобождение, если покупатель молчит после передачи, часов (0 = выкл)", "72"),
+        ("verification_price_stars",
+         "✅ Верификация продавца: полная цена, Stars", "50000"),
+        ("verification_free_until",
+         "✅ Верификация бесплатно до даты (YYYY-MM-DD, Киев)", "2027-01-01"),
+        ("verification_discount70_until",
+         "✅ Верификация −70% до даты", "2027-02-01"),
+        ("verification_discount10_until",
+         "✅ Верификация −10% до даты", "2027-03-01"),
+        ("promotion_price_stars",
+         "💎 Продвижение объявления в топ: цена, Stars", "500"),
+        ("promotion_days", "💎 Продвижение в топ: дней", "7"),
+        ("plugins_enabled",
+         "🧩 Включённые плагины (имена через запятую; по умолчанию "
+         "vienna_transport для шаблона мест с Австрией, пусто = выключить)",
+         "vienna_transport"),
+        ("moderation_ai_enabled",
+         "🤖 AI-модерация владельца включена (1/0; нужен плагин с хуком moderation; нелегальное сейчас ловит ручная модерация и жалобы)", "0"),
     ]
 
     def notify_user(self, telegram_id, text: str) -> bool:
@@ -248,13 +271,39 @@ class AdminApp:
         <p>⚠️ Комиссию и срок потом можно <b>только повышать</b>. По умолчанию
         здесь 0/выключено, пока владелец не задаст значения выше и не включит
         программу в профиле бота.</p></fieldset>"""
-        body += """<fieldset><legend>Резервная копия</legend>
+        body += """<fieldset><legend>Резервная копия и план переезда</legend>
+        <p>Автоматический бэкап: ежедневно в папку <code>backups/</code>
+        (ротация 14 файлов). Экспорт включает пользователей, объявления,
+        заказы, балансы (ledger), отзывы, акции и настройки.</p>
         <p><a href="/export.json">Скачать экспорт базы (JSON)</a> — его можно
         хранить где угодно, в том числе документом в приватной Telegram-группе.
         Живая база при этом остаётся в SQLite на сервере/ноутбуке.</p>
+        <p>⚠️ Фото объявлений хранятся как Telegram file_id и могут не
+        пережить смену бота. Опционально скачайте файлы фото в бэкап
+        (нужен прямой BOT_TOKEN в .env):</p>
+        <form method=post action=/backup/photos>
+        <button>Скачать фото в backups/photos</button></form>
         <form method=post action=/import>
         <textarea name=data rows=6 cols=80 placeholder="Вставьте JSON экспорта для импорта (заменит все данные!)"></textarea><br>
         <button onclick="return confirm('Импорт заменит все данные. Продолжить?')">Импортировать</button>
+        </form>
+        <h3>🚚 План переезда на нового бота</h3>
+        <ol>
+        <li>Создайте нового бота в @BotFather (Bot Management Mode — если
+        используете персональные магазины).</li>
+        <li>Вставьте новый токен в <code>.env</code> как BOT_TOKEN
+        (TOKEN_ENCRYPTION_KEY и ADMIN_PASSWORD оставьте прежние).</li>
+        <li>Импортируйте бэкап: формой выше или
+        <code>python3 -m app.migrate backup.json marketplace.db</code>.</li>
+        <li>Запустите <code>python3 -m app.main both</code> — все данные
+        на месте. Токены персональных ботов в бэкап не попадают:
+        владельцы пересоздадут/перепривяжут магазины.</li>
+        <li>Сообщите пользователям о новом боте рассылкой ниже (через
+        старого бота, пока он работает) или постом в канале.</li>
+        </ol>
+        <form method=post action=/migrate/broadcast>
+        <input name=new_bot placeholder="@new_bot_username" size=40>
+        <button onclick="return confirm('Разослать всем пользователям?')">📣 Рассылка о новом боте</button>
         </form></fieldset>"""
         return self.page("Настройки маркетплейса", body)
 
@@ -712,6 +761,108 @@ class AdminApp:
                  "не показываются.</p>")
         return self.page("🆘 Поддержка", body)
 
+    def escrow_page(self, message: str = "") -> bytes:
+        rows = []
+        for deal in self.db.escrow_deals():
+            actions = ""
+            if deal["status"] in ("held", "delivered", "confirmed",
+                                  "disputed"):
+                actions = (
+                    f'<form method=post action=/escrow/resolve>'
+                    f'<input type=hidden name=id value={deal["id"]}>'
+                    f'<select name=decision>'
+                    f'<option value=refund>↩️ Вернуть покупателю</option>'
+                    f'<option value=seller>🔓 Отдать продавцу</option>'
+                    + ('<option value=split>⚖️ Разделить</option>'
+                       if deal["status"] == "disputed" else "")
+                    + '</select>'
+                    f'<input name=seller_percent type=number value=50 '
+                    f'min=0 max=100 title="% продавцу при разделе">'
+                    f'<button>Решить</button></form>')
+            rows.append([
+                str(deal["id"]), esc(deal["listing_title"]),
+                esc(deal["buyer_username"] or deal["buyer_id"]),
+                esc(deal["seller_username"] or deal["seller_id"]),
+                f"{deal['amount_stars']} ⭐ (продавцу "
+                f"{deal['seller_amount_stars']}, комиссия "
+                f"{deal['commission_stars']})",
+                esc(deal["status"]),
+                esc(deal.get("dispute_reason") or ""),
+                esc(deal.get("admin_decision") or ""),
+                actions])
+        body = message + self.table(
+            ["#", "Объявление", "Покупатель", "Продавец", "Сумма",
+             "Статус", "Спор", "Решение", "Действие"], rows)
+        body += ("<p>🔒 Stars физически на балансе бота, холд — внутренний "
+                 "учёт площадки. Возврат покупателю: сначала пробуем "
+                 "Telegram refundStarPayment, если не вышло — компенсация "
+                 "на внутренний баланс покупателя. Секретная выдача "
+                 "(адрес/код) здесь не показывается.</p>")
+        return self.page("🔒 Эскроу-сделки", body)
+
+    def verification_page(self, message: str = "") -> bytes:
+        rows = []
+        for req in self.db.verification_requests():
+            actions = ""
+            if req["status"] == "pending_review":
+                actions = (
+                    f'<form method=post action=/verification/resolve>'
+                    f'<input type=hidden name=id value={req["id"]}>'
+                    f'<select name=decision>'
+                    f'<option value=approve>✅ Одобрить (бейдж)</option>'
+                    f'<option value=reject>❌ Отклонить</option></select>'
+                    f'<input name=note placeholder="причина/комментарий">'
+                    f'<button>Решить</button></form>')
+            rows.append([
+                str(req["id"]),
+                esc(req.get("user_username") or req["user_id"]),
+                esc(req.get("about") or ""),
+                esc(req.get("socials") or ""),
+                esc(req.get("docs_links") or ""),
+                f"{req['price_stars']} ⭐",
+                esc(req["status"]),
+                esc(req.get("decision_note") or ""),
+                actions])
+        body = message + self.table(
+            ["#", "Пользователь", "Кто вы", "Соцсети", "Ссылки/описание",
+             "Цена", "Статус", "Решение", "Действие"], rows)
+        body += ("<p>✅ Оплата не гарантирует одобрение. При отказе "
+                 "возврат Stars вручную через refundStarPayment или "
+                 "компенсацией по правилам площадки. Паспорта в бот не "
+                 "принимаются — только ссылки/описание.</p>")
+        return self.page("✅ Верификация продавцов", body)
+
+    def reports_page(self, message: str = "") -> bytes:
+        labels = {"fraud": "🚨 Мошенничество (критично)",
+                  "wrong": "📍 Неверные координаты/описание",
+                  "spam": "📢 Спам", "abuse": "🤬 Оскорбления",
+                  "other": "❓ Другое"}
+        rows = []
+        for report in self.db.reports(status=None):
+            actions = ""
+            if report["status"] == "open":
+                actions = (
+                    f'<form method=post action=/reports/resolve>'
+                    f'<input type=hidden name=id value={report["id"]}>'
+                    f'<input name=decision placeholder="решение">'
+                    f'<button>Закрыть с решением</button></form>')
+            rows.append([
+                str(report["id"]),
+                labels.get(report["category"], esc(report["category"])),
+                f"{esc(report['target_type'])} #{report['target_id']}",
+                esc(report.get("text") or ""),
+                esc(report["status"]),
+                esc(str(report.get("created_at") or "")[:16]),
+                esc(report.get("decision") or ""),
+                actions])
+        body = message + self.table(
+            ["#", "Категория", "Цель", "Текст", "Статус", "Дата",
+             "Решение", "Действие"], rows)
+        body += ("<p>⚠️ Очередь: критичные (мошенничество) сверху, "
+                 "затем по важности и дате. О решении бот уведомляет "
+                 "автора жалобы.</p>")
+        return self.page("⚠️ Жалобы", body)
+
     # ---------------------------------------------------------------- posts
     def handle_post(self, path: str, form: dict) -> tuple[str, str]:
         """Returns (redirect_path, message_html)."""
@@ -811,10 +962,20 @@ class AdminApp:
                                      'канала-витрины в настройках.</p>')
             api = TelegramAPI(self.config.bot_token,
                               connector=self.config.telegram_connector)
+            description = listing["description"] or ""
+            # Secret delivery / paid coordinates never reach the channel,
+            # even if a seller pasted them into the description.
+            for hidden in (listing.get("secret_text") or "",
+                           listing.get("coordinates_text") or ""):
+                if hidden.strip():
+                    description = description.replace(hidden.strip(),
+                                                      "[скрыто]")
+            from .logic import redact_coordinates
+            description = redact_coordinates(description)
             text = (f"📍 <b>{esc(listing['title'])}</b>\n"
                     f"{esc(listing['country_name'])}, {esc(listing['city_name'] or '')}\n"
-                    f"{esc(listing['description'])}\n"
-                    f"💰 Координаты: {listing['price_stars']} ⭐ в боте")
+                    f"{esc(description)}\n"
+                    f"💰 В боте: {listing['price_stars']} ⭐")
             try:
                 if listing["photos"]:
                     api.send_photo(int(channel_id), listing["photos"][0], text)
@@ -908,8 +1069,23 @@ class AdminApp:
             return "/listings", '<p class=ok>Объявление добавлено.</p>'
         if path == "/listings/status":
             if val("status") in ("approved", "rejected", "hidden", "pending"):
+                before = db.listing(num("id"))
                 db.execute("UPDATE listings SET status = ? WHERE id = ?",
                            (val("status"), num("id")))
+                if val("status") == "approved" and before and \
+                        before.get("status") != "approved":
+                    listing = db.listing(num("id"))
+                    seen = set()
+                    text = (f"🔔 <b>Новое объявление</b>\n"
+                            f"{esc(listing['title'][:80])}")
+                    for match in db.saved_search_matches(listing):
+                        if match["telegram_id"] not in seen:
+                            seen.add(match["telegram_id"])
+                            self.notify_user(match["telegram_id"], text)
+                    for sub in db.subscribers_of(listing["author_id"]):
+                        if sub["telegram_id"] not in seen:
+                            seen.add(sub["telegram_id"])
+                            self.notify_user(sub["telegram_id"], text)
             return "/listings", '<p class=ok>Статус обновлён.</p>'
         if path == "/listings/verify":
             listing = db.set_listing_verified(num("id"), val("verified") == "1")
@@ -1006,6 +1182,132 @@ class AdminApp:
             except TelegramError as exc:
                 return "/support", f'<p class=err>Telegram: {esc(exc)}</p>'
             return "/support", '<p class=ok>Ответ отправлен пользователю в боте.</p>'
+        if path == "/backup/photos":
+            from .backup import download_photos
+            result = download_photos(db, self.config.bot_token)
+            return "/settings", (f'<p class=ok>Фото: скачано '
+                                 f'{result["downloaded"]}, пропущено '
+                                 f'{result["skipped"]}. '
+                                 f'{esc(result["note"])}</p>')
+        if path == "/migrate/broadcast":
+            new_bot = val("new_bot").lstrip("@")
+            if not re.fullmatch(r"[A-Za-z0-9_]{5,64}", new_bot or ""):
+                return "/settings", '<p class=err>Укажите username нового бота.</p>'
+            sent = 0
+            api = TelegramAPI(self.config.bot_token,
+                              connector=self.config.telegram_connector)
+            for row in db.query(
+                    "SELECT telegram_id FROM users "
+                    "WHERE COALESCE(notify_enabled, 1) = 1"):
+                try:
+                    api.send_message(
+                        int(row["telegram_id"]),
+                        f"🚚 <b>Мы переехали!</b>\nМаркетплейс теперь "
+                        f"здесь: https://t.me/{new_bot}\nВаши объявления, "
+                        "баланс и история сохранены.")
+                    sent += 1
+                except TelegramError:
+                    continue
+            return "/settings", f'<p class=ok>Рассылка отправлена: {sent} пользователям.</p>'
+        if path == "/verification/resolve":
+            approve = val("decision") == "approve"
+            request = db.decide_verification(num("id"), approve,
+                                             val("note"))
+            if not request:
+                return "/verification", ('<p class=err>Заявка не найдена '
+                                         'или уже решена.</p>')
+            refund_note = ""
+            if not approve and request.get("charge_id") and (
+                    self.config.bot_token
+                    or self.config.telegram_connector):
+                try:
+                    TelegramAPI(
+                        self.config.bot_token,
+                        connector=self.config.telegram_connector
+                    ).refund_star_payment(request["user_telegram_id"],
+                                          request["charge_id"])
+                    refund_note = " Stars возвращены через Telegram."
+                except TelegramError:
+                    refund_note = (" Возврат Stars не прошёл автоматически "
+                                   "— верните вручную по правилам.")
+            try:
+                TelegramAPI(self.config.bot_token,
+                            connector=self.config.telegram_connector
+                            ).send_message(
+                    int(request["user_telegram_id"]),
+                    ("✅ <b>Верификация одобрена!</b> Бейдж «✅ "
+                     "Верифицированный продавец» уже в профиле и "
+                     "карточках." if approve else
+                     "❌ <b>Верификация отклонена.</b> "
+                     + esc(val("note")) + refund_note))
+            except TelegramError:
+                pass
+            return "/verification", '<p class=ok>Решение сохранено, пользователь уведомлён.</p>'
+        if path == "/reports/resolve":
+            report = db.decide_report(num("id"), val("decision")
+                                      or "Рассмотрено модерацией.")
+            if not report:
+                return "/reports", '<p class=err>Жалоба не найдена или уже закрыта.</p>'
+            try:
+                TelegramAPI(self.config.bot_token,
+                            connector=self.config.telegram_connector
+                            ).send_message(
+                    int(report["reporter_telegram_id"]),
+                    f"⚠️ <b>Жалоба №{report['id']} рассмотрена.</b>\n"
+                    f"Решение: {esc(report['decision'])}")
+            except TelegramError:
+                pass
+            return "/reports", '<p class=ok>Жалоба закрыта, автор уведомлён.</p>'
+        if path == "/escrow/resolve":
+            deal = db.escrow_deal(num("id"))
+            if not deal or deal["status"] not in (
+                    "held", "delivered", "confirmed", "disputed"):
+                return "/escrow", '<p class=err>Сделка не найдена или уже завершена.</p>'
+            decision = val("decision")
+            note = ""
+            if decision == "seller":
+                _deal, done = db.release_escrow(deal["id"])
+                db.execute("UPDATE escrow_deals SET admin_decision = "
+                           "'seller' WHERE id = ?", (deal["id"],))
+                note = (f"🔓 Эскроу №{deal['id']}: админ отдал деньги "
+                        f"продавцу (+{deal['seller_amount_stars']} ⭐).")
+            elif decision == "split":
+                percent = min(100, max(0, num("seller_percent", 50)))
+                _deal, done, seller_credit, buyer_back = db.split_escrow(
+                    deal["id"], percent, compensation=True)
+                note = (f"⚖️ Эскроу №{deal['id']} разделён админом: "
+                        f"продавцу {seller_credit} ⭐, покупателю "
+                        f"{buyer_back} ⭐ на внутренний баланс.")
+            elif decision == "refund":
+                refunded_via_telegram = False
+                if deal.get("telegram_payment_charge_id") and (
+                        self.config.bot_token
+                        or self.config.telegram_connector):
+                    try:
+                        TelegramAPI(
+                            self.config.bot_token,
+                            connector=self.config.telegram_connector
+                        ).refund_star_payment(
+                            deal["buyer_telegram_id"],
+                            deal["telegram_payment_charge_id"])
+                        refunded_via_telegram = True
+                    except TelegramError:
+                        refunded_via_telegram = False
+                _deal, done = db.refund_escrow(
+                    deal["id"], compensation=not refunded_via_telegram)
+                note = (f"↩️ Эскроу №{deal['id']}: возврат покупателю "
+                        f"{deal['amount_stars']} ⭐ "
+                        + ("через Telegram." if refunded_via_telegram
+                           else "компенсацией на внутренний баланс "
+                                "(refundStarPayment недоступен)."))
+            else:
+                return "/escrow", '<p class=err>Неизвестное решение.</p>'
+            if not done:
+                return "/escrow", '<p class=err>Сделка уже завершена.</p>'
+            for tg_id in (deal["buyer_telegram_id"],
+                          deal["seller_telegram_id"]):
+                self.notify_user(tg_id, note)
+            return "/escrow", f'<p class=ok>{esc(note)}</p>'
         if path == "/withdrawals/status":
             if val("status") in ("paid", "rejected"):
                 db.set_withdrawal_status(num("id"), val("status"))
@@ -1028,6 +1330,9 @@ class AdminApp:
             "/managed-bots": self.managed_bots_page,
             "/partnerships": lambda: self.partnerships_page(message),
             "/support": lambda: self.support_page(message),
+            "/escrow": lambda: self.escrow_page(message),
+            "/verification": lambda: self.verification_page(message),
+            "/reports": lambda: self.reports_page(message),
         }
         handler = pages.get(path)
         if handler is None:

@@ -152,7 +152,7 @@ class NavigationTest(unittest.TestCase):
             cb(42, f"cat:{bratislava['id']}:{nature['id']}"))
         self.assertIn("Здесь пока пусто — стань первым",
                       self.api.messages[-1][1])
-        add = [(t, d) for t, d in buttons(self.api) if "Добавить место" in t]
+        add = [(t, d) for t, d in buttons(self.api) if "Добавить товар или место" in t]
         self.assertTrue(add, buttons(self.api))
         self.assertEqual(
             add[0][1],

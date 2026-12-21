@@ -11,12 +11,12 @@ import json
 import threading
 import time
 from collections import deque
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 
 from .config import Config
 from .crypto import TokenCipher, TokenEncryptionError, is_encrypted
-from .db import Database
+from .db import Database, now_iso
 from .logic import (
     apply_discount,
     category_descendant_ids,
@@ -42,7 +42,11 @@ from .logic import (
     parse_coordinates,
     fill_mark,
     resolve_place,
+    NEARBY_RADII_KM,
+    nearby_listings,
 )
+from . import moderation as moderation_engine
+from . import plugins as plugin_engine
 from . import promos as promo_engine
 from .payments import (PaymentProviderDisabled, PaymentRequest,
                        is_digital_listing, provider_for)
@@ -67,6 +71,16 @@ TERMS_TEXT = (
     "владельцем площадки вне Telegram после заявки на вывод и проверки.\n"
     "• Возврат возможен, если координаты неверны или место недоступно вопреки "
     "описанию: напишите в /paysupport.\n"
+    "• 🔒 Сделки с гарантией (эскроу): Stars физически на балансе бота, "
+    "холд — внутренний учёт площадки. Деньги уходят продавцу после "
+    "подтверждения покупателя или по истечении срока; при споре решает "
+    "администрация (вернуть / отдать продавцу / разделить).\n"
+    "• 🔐 Секретная выдача (адрес, код замка) открывается только после "
+    "оплаты и не показывается в превью.\n"
+    "• 📍 «Рядом»: точная локация поиска не сохраняется, в объявлениях "
+    "только район и примерное расстояние. Не делитесь домашним адресом.\n"
+    "• ✅ Верификация продавца не гарантирует честность каждой сделки; "
+    "оплата верификации не гарантирует одобрение.\n"
     "• Берегите места: не мусорьте и не оставляйте следов."
 )
 
@@ -81,27 +95,38 @@ PAYSUPPORT_TEXT = (
 # entry, profile/support buttons, listing card key lines. Dialogs, promos
 # and admin remain Russian for now.
 I18N = {
-    "other_countries": {"ru": "🌍 Другие страны", "en": "🌍 Other countries"},
-    "add_place": {"ru": "✨➕ Добавить место", "en": "✨➕ Add a place"},
-    "promotions": {"ru": "🎁 Акции и приведи друга",
-                   "en": "🎁 Promotions & invite a friend"},
-    "personal_bot": {"ru": "🤖 Персональный бот", "en": "🤖 Personal bot"},
-    "roles": {"ru": "🎨 Я автор / 🛍 Я продавец",
-              "en": "🎨 I'm an author / 🛍 I'm a seller"},
-    "profile": {"ru": "👤 Профиль", "en": "👤 Profile"},
-    "more": {"ru": "ℹ️ Ещё", "en": "ℹ️ More"},
-    "support": {"ru": "🆘 Поддержка", "en": "🆘 Support"},
-    "choose_country": {"ru": "🌍 Выберите страну или раздел:",
-                       "en": "🌍 Choose a country or section:"},
-    "verified": {"ru": "✅ Верифицировано площадкой (координаты проверены)",
-                 "en": "✅ Verified by the marketplace (coordinates checked)"},
-    "unverified": {"ru": "⏳ Не верифицировано", "en": "⏳ Not verified"},
-    "published": {"ru": "🗓 Опубликовано", "en": "🗓 Published"},
-    "buy_coords": {"ru": "🛒 Купить координаты", "en": "🛒 Buy coordinates"},
-    "price_coords": {"ru": "💰 Цена открытия координат",
-                     "en": "💰 Price to unlock coordinates"},
-    "empty_first": {"ru": "🌱 Здесь пока пусто — стань первым ✨➕",
-                    "en": "🌱 Nothing here yet — be the first ✨➕"},
+    # Coverage (honest): main screens (menu, profile, card, nearby,
+    # free, top, messages, favorites, promotions, support headers)
+    # in RU/EN/UK/SK; long add-listing dialogs are RU with EN key
+    # screens. User-generated content is never translated.
+    "other_countries": {"ru": "🌍 Другие страны", "en": "🌍 Other countries", "uk": "🌍 Інші країни", "sk": "🌍 Ostatné krajiny"},
+    "add_place": {"ru": "✨ Добавить товар или место", "en": "✨ Add a place or item", "uk": "✨ Додати товар або місце", "sk": "✨ Pridať tovar alebo miesto"},
+    "promotions": {"ru": "🎁 Акции и приведи друга", "en": "🎁 Promotions & invite a friend", "uk": "🎁 Акції та приведи друга", "sk": "🎁 Akcie a pozvi priateľa"},
+    "personal_bot": {"ru": "🤖 Персональный бот", "en": "🤖 Personal bot", "uk": "🤖 Персональний бот", "sk": "🤖 Osobný bot"},
+    "roles": {"ru": "👤 Автор / продавец", "en": "👤 Author / seller", "uk": "👤 Автор / продавець", "sk": "👤 Autor / predajca"},
+    "profile": {"ru": "👤 Профиль", "en": "👤 Profile", "uk": "👤 Профіль", "sk": "👤 Profil"},
+    "more": {"ru": "ℹ️ Ещё", "en": "ℹ️ More", "uk": "ℹ️ Ще", "sk": "ℹ️ Viac"},
+    "support": {"ru": "🆘 Поддержка", "en": "🆘 Support", "uk": "🆘 Підтримка", "sk": "🆘 Podpora"},
+    "choose_country": {"ru": "🌍 Выберите страну или раздел:", "en": "🌍 Choose a country or section:", "uk": "🌍 Оберіть країну або розділ:", "sk": "🌍 Vyberte krajinu alebo sekciu:"},
+    "verified": {"ru": "✅ Верифицировано площадкой (координаты проверены)", "en": "✅ Verified by the marketplace (coordinates checked)", "uk": "✅ Верифіковано майданчиком (координати перевірено)", "sk": "✅ Overené trhoviskom (súradnice skontrolované)"},
+    "unverified": {"ru": "⏳ Не верифицировано", "en": "⏳ Not verified", "uk": "⏳ Не верифіковано", "sk": "⏳ Neoverené"},
+    "published": {"ru": "🗓 Опубликовано", "en": "🗓 Published", "uk": "🗓 Опубліковано", "sk": "🗓 Zverejnené"},
+    "buy_coords": {"ru": "🛒 Купить координаты", "en": "🛒 Buy coordinates", "uk": "🛒 Купити координати", "sk": "🛒 Kúpiť súradnice"},
+    "price_coords": {"ru": "💰 Цена открытия координат", "en": "💰 Price to unlock coordinates", "uk": "💰 Ціна відкриття координат", "sk": "💰 Cena odomknutia súradníc"},
+    "empty_first": {"ru": "🌱 Здесь пока пусто — стань первым", "en": "🌱 Nothing here yet — be the first", "uk": "🌱 Тут поки порожньо — стань першим", "sk": "🌱 Zatiaľ prázdne — buďte prvý"},
+    "nearby": {"ru": "📍 Что рядом со мной", "en": "📍 Near me", "uk": "📍 Що поруч зі мною", "sk": "📍 Čo je blízko mňa"},
+    "free": {"ru": "🎁 Отдам бесплатно", "en": "🎁 Free stuff", "uk": "🎁 Віддам безкоштовно", "sk": "🎁 Darujem zadarmo"},
+    "top": {"ru": "🔥 Топ", "en": "🔥 Top", "uk": "🔥 Топ", "sk": "🔥 Top"},
+    "messages": {"ru": "💬 Сообщения", "en": "💬 Messages", "uk": "💬 Повідомлення", "sk": "💬 Správy"},
+    "favorites": {"ru": "❤️ Избранное", "en": "❤️ Favorites", "uk": "❤️ Обране", "sk": "❤️ Obľúbené"},
+    "back": {"ru": "🔙 Назад", "en": "🔙 Back", "uk": "🔙 Назад", "sk": "🔙 Späť"},
+    "menu": {"ru": "🏠 Меню", "en": "🏠 Menu", "uk": "🏠 Меню", "sk": "🏠 Menu"},
+    "write_author": {"ru": "✉️ Написать автору", "en": "✉️ Message the author", "uk": "✉️ Написати автору", "sk": "✉️ Napísať autorovi"},
+    "report": {"ru": "⚠️ Пожаловаться", "en": "⚠️ Report", "uk": "⚠️ Поскаржитися", "sk": "⚠️ Nahlásiť"},
+    "verified_seller": {"ru": "✅ Верифицированный продавец", "en": "✅ Verified seller", "uk": "✅ Верифікований продавець", "sk": "✅ Overený predajca"},
+    "unverified_seller": {"ru": "⏳ Не верифицирован", "en": "⏳ Not verified", "uk": "⏳ Не верифікований", "sk": "⏳ Neoverený"},
+    "language": {"ru": "🌐 Язык / Language", "en": "🌐 Language / Язык", "uk": "🌐 Мова / Language", "sk": "🌐 Jazyk / Language"},
+    "lang_coverage": {"ru": "основные экраны; длинные диалоги добавления пока по-русски", "en": "main screens; long add dialogs are still in Russian", "uk": "основні екрани; довгі діалоги додавання поки російською", "sk": "hlavné obrazovky; dlhé dialógy pridávania sú zatiaľ v ruštine"},
 }
 
 FALLBACK_TEXT = (
@@ -131,6 +156,8 @@ class Bot:
         self.cipher = (TokenCipher.from_env(config.token_encryption_key)
                        if config.token_encryption_key else None)
         self.children = ChildBotManager(self) if not self.is_child else None
+        # Owner-installed plugins only (plugins/ + plugins_enabled).
+        self.plugins = plugin_engine.load_plugins(db)
         self.states: dict[int, dict] = {}  # telegram_id -> dialog state
         self._rate: dict[tuple[int, str], deque] = {}
         # chat_id -> message_id of the last navigation message to replace
@@ -139,6 +166,11 @@ class Bot:
         # misunderstood message never throws them back to the main menu.
         self._context: dict[int, str] = {}
         self._lang: dict[int, str] = {}
+        # chat_id -> recent bot message ids (for /start + navigation
+        # cleanup); protected ids (payments, coordinates, secrets,
+        # confirmations sent with edit=False) are never deleted.
+        self._bot_messages: dict[int, list[int]] = {}
+        self._protected_messages: set[tuple[int, int]] = set()
         self._stop = threading.Event()
 
     def rate_limited(self, telegram_id: int, bucket: str = "general",
@@ -191,7 +223,7 @@ class Bot:
 
     def remember_lang(self, chat_id: int, user: dict):
         self._lang[chat_id] = (user.get("language") or "ru") \
-            if user.get("language") in ("ru", "en") else "ru"
+            if user.get("language") in ("ru", "en", "uk", "sk") else "ru"
 
     def send(self, chat_id: int, text: str, rows: list | None = None,
              edit: bool = True):
@@ -203,17 +235,90 @@ class Bot:
         target = self._nav.pop(chat_id, None) if edit else None
         if target and hasattr(self.api, "edit_message_text"):
             try:
-                return self.api.edit_message_text(chat_id, target, text, markup)
+                result = self.api.edit_message_text(
+                    chat_id, target, text, markup)
+                self._track_message(chat_id, target, protected=not edit)
+                return result
             except TelegramError:
                 # Photo message / too old / unchanged: delete and resend.
                 try:
                     self.api.delete_message(chat_id, target)
                 except TelegramError:
                     pass
+                self._forget_message(chat_id, target)
+        try:
+            result = self.api.send_message(chat_id, text, markup)
+            self._track_message(chat_id, result, protected=not edit)
+            return result
+        except TelegramError as exc:
+            print(f"[bot] send_message failed: {exc}")
+
+    def _track_message(self, chat_id: int, result, protected: bool = False):
+        message_id = result if isinstance(result, int) else \
+            (result or {}).get("message_id") if isinstance(result, dict) \
+            else None
+        if not message_id:
+            return
+        ids = self._bot_messages.setdefault(chat_id, [])
+        if message_id not in ids:
+            ids.append(message_id)
+        del ids[:-30]
+        if protected:
+            self._protected_messages.add((chat_id, message_id))
+
+    def _forget_message(self, chat_id: int, message_id: int):
+        ids = self._bot_messages.get(chat_id) or []
+        if message_id in ids:
+            ids.remove(message_id)
+        self._protected_messages.discard((chat_id, message_id))
+
+    def cleanup_bot_messages(self, chat_id: int,
+                             keep_message_id: int | None = None):
+        """Delete previous bot navigation messages (old screens above),
+        keeping payments, coordinates, secrets and confirmations."""
+        for message_id in list(self._bot_messages.get(chat_id) or []):
+            if message_id == keep_message_id:
+                continue
+            if (chat_id, message_id) in self._protected_messages:
+                continue
+            try:
+                self.api.delete_message(chat_id, message_id)
+            except TelegramError:
+                pass
+            self._forget_message(chat_id, message_id)
+
+    def send_photo_tracked(self, chat_id: int, photo: str, caption: str,
+                           rows: list | None = None,
+                           protected: bool = False):
+        result = self.api.send_photo(
+            chat_id, photo, caption,
+            inline_keyboard(rows) if rows else None)
+        self._track_message(chat_id, result, protected=protected)
+        return result
+
+    def send_location_request(self, chat_id: int, text: str):
+        """Reply-keyboard button that asks Telegram for the user's
+        location (request_location). Location is used in-memory only."""
+        markup = {
+            "keyboard": [[{"text": "📍 Поделиться локацией",
+                           "request_location": True}]],
+            "resize_keyboard": True,
+            "one_time_keyboard": True,
+        }
         try:
             return self.api.send_message(chat_id, text, markup)
         except TelegramError as exc:
-            print(f"[bot] send_message failed: {exc}")
+            print(f"[bot] location request failed: {exc}")
+
+    def send_remove_keyboard(self, chat_id: int, text: str,
+                             rows: list | None = None):
+        try:
+            self.api.send_message(chat_id, text,
+                                  {"remove_keyboard": True})
+        except TelegramError:
+            pass
+        if rows is not None:
+            self.send(chat_id, "👇", rows)
 
     # Settings set by the admin in the setup wizard override .env defaults,
     # so the buyer never has to configure anything.
@@ -272,7 +377,7 @@ class Bot:
         context = self._context.get(chat_id, "menu")
         if context and context != "menu":
             rows = [[("🔙 Вернуться туда, где был", context)],
-                    [("🏠 Меню", "menu"), ("✨➕ Добавить место", "add:start")]]
+                    [("🏠 Меню", "menu"), ("✨ Добавить товар или место", "add:start")]]
         else:
             rows = self.main_menu_rows(chat_id)
         self.send(chat_id, FALLBACK_TEXT, rows)
@@ -333,6 +438,10 @@ class Bot:
         add_label = (tpl["add_label"] if self.lang(chat_id) == "ru"
                      else self.t("add_place", chat_id))
         rows.append([(add_label, "add:start")])
+        rows.append([(self.t("nearby", chat_id), "nearby"),
+                     (self.t("free", chat_id), "free_list")])
+        rows.append([(self.t("top", chat_id), "top"),
+                     (self.t("messages", chat_id), "messages")])
         if not self.is_child:
             if feature_enabled(self.db, "promotions"):
                 rows.append([(self.t("promotions", chat_id), "promotions")])
@@ -340,6 +449,7 @@ class Bot:
                 rows.append([(self.t("personal_bot", chat_id), "personal_bot")])
         if feature_enabled(self.db, "roles"):
             rows.append([(self.t("roles", chat_id), "roles")])
+        rows += plugin_engine.menu_rows(self.plugins, self, chat_id)
         rows.append([(self.t("profile", chat_id), "profile"), (self.t("more", chat_id), "more")])
         rows.append([(self.t("support", chat_id), "support")])
         return rows
@@ -401,7 +511,7 @@ class Bot:
     def show_roles(self, chat_id: int, user: dict):
         fresh = self.db.one("SELECT * FROM users WHERE id = ?", (user["id"],)) or user
         self.set_context(chat_id, "roles")
-        lines = ["🎨🛍 <b>Автор или продавец?</b>",
+        lines = ["👤 <b>Автор или продавец?</b>",
                  "Один человек может быть обоими; переключение в один тап.\n",
                  f"🎨 Автор мест: {'✅ зарегистрирован' if fresh.get('is_author') else 'не зарегистрирован'}"
                  + (" · текущий интерфейс" if fresh.get("active_role") == "author" else ""),
@@ -439,6 +549,7 @@ class Bot:
         lines = [title,
                  f"💰 Баланс: доступно {summary['available_stars']} ⭐ · "
                  f"на холде (вывод) {summary['hold_stars']} ⭐ · "
+                 f"🔒 эскроу на холде {summary.get('escrow_hold_stars', 0)} ⭐ · "
                  f"всего заработано {summary['total_earned_stars']} ⭐",
                  f"🧾 Продаж: {summary['sales_count']} · доход с продаж: "
                  f"{summary['sales_income_stars']} ⭐",
@@ -470,17 +581,17 @@ class Bot:
         if not items:
             lines.append("🌱 Пока пусто — добавьте первую карточку кнопкой ниже.")
         if role == "author":
-            rows = [[("✨➕ Добавить место", "add:start")],
+            rows = [[("✨ Добавить товар или место", "add:start")],
                     [("💰 Баланс и вывод", "withdraw")]]
         else:
-            rows = [[("✨➕ Добавить товар/услугу", "add_seller")],
+            rows = [[("✨ Добавить товар/услугу", "add_seller")],
                     [("🧾 Заказы", "seller_orders"),
                      ("🕵 Модерация моих объявлений", "seller_moderation")],
                     [("💰 Баланс и вывод", "withdraw")]]
         rows.append([("📊 По доходу", f"role_sort:{role}:income"),
                      ("🗓 По дате", f"role_sort:{role}:date"),
                      ("⭐ По рейтингу", f"role_sort:{role}:rating")])
-        rows.append([("🎨 Я автор / 🛍 Я продавец", "roles")])
+        rows.append([("👤 Автор / продавец", "roles")])
         rows.append(self.back_row())
         self.send(chat_id, "\n".join(lines), rows)
 
@@ -540,16 +651,33 @@ class Bot:
         socials = {f: fresh.get(f) or "" for f in SOCIAL_FIELDS}
         filled = [f"{SOCIAL_LABELS[f]}: {esc(socials[f])}"
                   for f in SOCIAL_FIELDS if socials[f]]
+        filled += [f"{esc(s['name'])}: {esc(s['url'])}"
+                   for s in self.db.custom_socials(user["id"])]
         ig_line = ("🌐 Соцсети: " + " · ".join(filled) if filled else
                    "🌐 Соцсети: не указаны (по умолчанию пусто)")
+        if fresh.get("profile_emoji"):
+            ig_line = (f"{esc(fresh['profile_emoji'])} Ваш эмодзи профиля"
+                       + (" (custom emoji)" if fresh.get("custom_emoji_id")
+                          else "") + "\n" + ig_line)
         share = ("https://t.me/share/url?url=" + quote(link, safe="")
                  + "&text=" + quote(
                      "📍 Красивые места и координаты за Stars — заходи!", safe=""))
         pending = [l for l in self.db.listings(
             author_id=user["id"], status="pending",
             shop_id=self.catalog_shop_id)]
+        trust = self.db.trust_badges(user["id"])
+        trust_line = " · ".join(trust["badges"]) if trust["badges"] else ""
+        if trust["success_percent"] is not None:
+            trust_line += (f"{' · ' if trust_line else ''}успешных сделок: "
+                           f"{trust['success_percent']}%")
+        if trust["avg_reply_hours"] is not None:
+            trust_line += (f"{' · ' if trust_line else ''}средний ответ: "
+                           f"{trust['avg_reply_hours']} ч")
         lines = [
-            "👤 <b>Профиль</b>", ig_line, "",
+            "👤 <b>Профиль</b>",
+            self.verified_badge(fresh),
+        ] + ([trust_line] if trust_line else []) + [
+            ig_line, "",
             f"👥 <b>Твоя ссылка</b> (код привязан к тебе"
             + (f", @{esc(fresh.get('username'))}" if fresh.get("username") else "")
             + "):",
@@ -562,11 +690,15 @@ class Bot:
         if role_line:
             lines.append(f"Роли: {role_line.strip(' ·')}")
         lang_now = fresh.get("language") or "ru"
-        lines.append(f"🌐 Язык / Language: {'English' if lang_now == 'en' else 'Русский'} "
-                     "(меню и карточка; диалоги пока по-русски)")
-        rows = [[("🌐 English" if lang_now != "en" else "🌐 Русский",
-                  "lang:en" if lang_now != "en" else "lang:ru")],
-                [("🎨 Я автор / 🛍 Я продавец", "roles")],
+        lang_names = {"ru": "Русский", "en": "English",
+                      "uk": "Українська", "sk": "Slovenčina"}
+        lines.append(f"{self.t('language', chat_id)}: "
+                     f"{lang_names.get(lang_now, 'Русский')} "
+                     f"({self.t('lang_coverage', chat_id)})")
+        rows = [[("🌐 Русский", "lang:ru"), ("🌐 English", "lang:en")],
+                [("🌐 Українська", "lang:uk"),
+                 ("🌐 Slovenčina", "lang:sk")],
+                [("👤 Автор / продавец", "roles")],
                 [("📤 Поделиться ссылкой", share)],
                 [("📜 История покупок", "history"),
                  ("💰 Баланс и вывод", "withdraw")],
@@ -574,6 +706,12 @@ class Bot:
                  ("⭐ Пополнение Stars", "topup")],
                 [("🎟 Купоны", "coupons"),
                  ("🎁 Активировать промо", "promo:activate")],
+                [("💬 Сообщения", "messages")],
+                [("❤️ Избранное", "favorites"),
+                 ("🔔 Сохранённый поиск", "saved_searches")],
+                [("🔔 Уведомления: вкл" if fresh.get("notify_enabled", 1)
+                  else "🔕 Уведомления: выкл", "notify_toggle")],
+                [("✅ Верификация продавца", "verification")],
                 [("🌐 Мои соцсети", "profile_socials")],
                 [("⭐ Партнёрская программа Telegram", "affiliate")]]
         if pending:
@@ -626,13 +764,27 @@ class Bot:
     def show_socials_editor(self, chat_id: int, user: dict):
         fresh = self.db.one("SELECT * FROM users WHERE id = ?", (user["id"],)) or user
         lines = ["🌐 <b>Мои соцсети</b>",
-                 "Кнопки в карточке автора и магазина показываются только "
-                 "для заполненных полей. По умолчанию всё пусто."]
+                 "Соцсети показываются в вашем профиле автора/магазина. "
+                 "Связь с автором в карточках — только через бота. "
+                 "По умолчанию всё пусто."]
         rows = []
         for field in SOCIAL_FIELDS:
             value = fresh.get(field) or ""
             lines.append(f"{SOCIAL_LABELS[field]}: {esc(value) if value else '—'}")
             rows.append([(f"✏️ {SOCIAL_LABELS[field]}", f"social_set:{field}")])
+        for social in self.db.custom_socials(user["id"]):
+            lines.append(f"🔗 {esc(social['name'])}: {esc(social['url'])}")
+            rows.append([(f"🗑 {truncate(social['name'], 30)}",
+                          f"custom_social_delete:{social['id']}")])
+        emoji_line = fresh.get("profile_emoji") or "—"
+        if fresh.get("custom_emoji_id"):
+            emoji_line += " (custom emoji, Premium)"
+        if fresh.get("profile_sticker_id"):
+            emoji_line += " + свой стикер"
+        lines.append(f"🎨 Мой эмодзи/стикер профиля: {esc(emoji_line)}")
+        rows.append([("➕ Своя соцсеть (название + ссылка)",
+                      "custom_social_add")])
+        rows.append([("🎨 Мой эмодзи или стикер", "profile_emoji")])
         rows.append([("🔙 Профиль", "profile"), ("🏠 Меню", "menu")])
         self.send(chat_id, "\n".join(lines), rows)
 
@@ -662,6 +814,102 @@ class Bot:
             "👑 Владельцу: профиль бота → Affiliate Program (вручную, "
             "в Bot API метода нет; комиссию потом только повышать).",
             [self.back_row()])
+
+    # -------------------------------------------------------------- nearby
+    def show_nearby(self, chat_id: int):
+        self.set_context(chat_id, "nearby")
+        rows = [[(f"{radius} км", f"nearby_radius:{radius}")
+                 for radius in NEARBY_RADII_KM],
+                self.back_row()]
+        self.send(
+            chat_id,
+            "📍 <b>Что рядом со мной</b>\n"
+            "Выберите радиус, затем поделитесь локацией кнопкой.\n"
+            "🔒 Локация не сохраняется: используем только для этого "
+            "поиска. Точные координаты платных мест не показываем — "
+            "только примерное расстояние и район. Не делитесь домашним "
+            "адресом без необходимости.", rows)
+
+    def ask_nearby_location(self, chat_id: int, user: dict, radius_km: int):
+        if radius_km not in NEARBY_RADII_KM:
+            radius_km = 5
+        # Only the chosen radius is kept in dialog state — never location.
+        self.states[user["telegram_id"]] = {
+            "step": "nearby_location", "radius_km": radius_km}
+        self.send_location_request(
+            chat_id,
+            f"📍 Ищем в радиусе {radius_km} км. Нажмите кнопку ниже 👇\n"
+            "🔒 Локация не сохраняется после поиска.")
+
+    def show_nearby_results(self, chat_id: int, lat: float, lng: float,
+                            radius_km: int):
+        listings = self.db.listings(
+            visibility_scope=(self.shop_id if self.is_child else "main"))
+        found = nearby_listings(listings, lat, lng, radius_km)
+        # Location goes out of scope here; nothing is persisted.
+        self.set_context(chat_id, "nearby")
+        if not found:
+            rows = [[(f"{radius} км", f"nearby_radius:{radius}")
+                     for radius in NEARBY_RADII_KM if radius > radius_km],
+                    [("🎁 Отдать бесплатно рядом", "add_free")],
+                    self.back_row()]
+            rows = [r for r in rows if r]
+            return self.send(
+                chat_id,
+                f"📍 В радиусе {radius_km} км пока пусто 🌱\n"
+                "Попробуйте радиус больше — или добавьте своё место/вещь.",
+                rows)
+        rows = []
+        for item in found[:10]:
+            price = ("🎁 бесплатно" if item.get("is_free")
+                     else f"{item['price_stars']} ⭐"
+                     if item.get("product_type") == "digital"
+                     else f"{item.get('price_amount') or ''} "
+                          f"{item.get('price_currency') or ''}".strip())
+            district = item.get("district") or item.get("city_name") \
+                or item.get("locality_name") or ""
+            label = (f"{item['distance_text']} · "
+                     f"{truncate(item['title'], 34)} — {price}"
+                     + (f" · {district}" if district else ""))
+            rows.append([(truncate(label, 64), f"listing:{item['id']}")])
+        rows.append([(f"{radius} км", f"nearby_radius:{radius}")
+                     for radius in NEARBY_RADII_KM])
+        rows.append(self.back_row())
+        self.send(
+            chat_id,
+            f"📍 <b>Рядом с вами</b> (радиус {radius_km} км, "
+            f"нашлось {len(found)}):\n"
+            "Расстояния примерные, точные координаты — только после "
+            "оплаты или договорённости.", rows)
+
+    def show_free_list(self, chat_id: int):
+        self.set_context(chat_id, "free_list")
+        listings = [item for item in self.db.listings(
+            visibility_scope=(self.shop_id if self.is_child else "main"))
+            if item.get("is_free")]
+        if not listings:
+            return self.send(
+                chat_id,
+                "🎁 <b>Отдам бесплатно</b>\nПока пусто 🌱\n"
+                "Отдайте вещь рядом — её заберут через бота.",
+                [[("🎁 Отдать бесплатно", "add_free")],
+                 [("📍 Что рядом со мной", "nearby")],
+                 self.back_row()])
+        rows = []
+        for item in listings[:10]:
+            district = item.get("district") or item.get("city_name") \
+                or item.get("locality_name") or ""
+            rows.append([(truncate(
+                f"🎁 {truncate(item['title'], 38)}"
+                + (f" · {district}" if district else ""), 64),
+                f"listing:{item['id']}")])
+        rows.append([("🎁 Отдать бесплатно", "add_free"),
+                     ("📍 Рядом со мной", "nearby")])
+        rows.append(self.back_row())
+        self.send(chat_id,
+                  f"🎁 <b>Отдам бесплатно</b> ({len(listings)}):\n"
+                  "Нажмите карточку и «Забрать» — связь через бота, "
+                  "без личных контактов.", rows)
 
     # ------------------------------------------------------------- catalog
     def show_place_search(self, chat_id: int, text: str) -> bool:
@@ -728,15 +976,15 @@ class Bot:
             return self.send(
                 chat_id,
                 f"{crumb}\n\n🌱 Городов пока нет. Здесь пока пусто — "
-                "стань первым ✨➕ Добавьте своё место, или загляните в "
+                "стань первым ✨ Добавьте своё место, или загляните в "
                 "другую страну.",
-                [[("✨➕ Добавить место", f"add_here:{country_id}:0:0")],
+                [[("✨ Добавить товар или место", f"add_here:{country_id}:0:0")],
                  self.back_row()])
         for c in cities:
             n = self.db.approved_count("city_id", c["id"],
                                        shop_id=self.catalog_shop_id)
             rows.append([(f"🏙 {c['name']} · {fill_mark(n)}", f"city:{c['id']}")])
-        rows.append([("✨➕ Добавить место", f"add_here:{country_id}:0:0")])
+        rows.append([("✨ Добавить товар или место", f"add_here:{country_id}:0:0")])
         rows.append(self.back_row(f"country:{country_id}" if region else "menu"))
         self.send(
             chat_id,
@@ -770,7 +1018,7 @@ class Bot:
                           f"{cat['name']} · {fill_mark(n)}",
                           f"cat:{city_id}:{cat['id']}")])
         rows.append([("📋 Все места города", f"cat:{city_id}:0")])
-        rows.append([("✨➕ Добавить место",
+        rows.append([("✨ Добавить товар или место",
                       f"add_here:{city['country_id']}:{city_id}:0")])
         rows.append(self.back_row(f"country:{city['country_id']}"))
         self.send(chat_id, f"{crumb}\n\nЧто посмотреть?", rows)
@@ -820,23 +1068,33 @@ class Bot:
         if not listings:
             return self.send(
                 chat_id,
-                f"{crumb}\n\n🌱 Здесь пока пусто — стань первым ✨➕\n"
+                f"{crumb}\n\n🌱 Здесь пока пусто — стань первым ✨\n"
                 "Добавьте своё место в этот город и категорию, или "
                 "посмотрите другой город.",
-                [[("✨➕ Добавить место", add_data)],
+                [[("✨ Добавить товар или место", add_data)],
                  self.back_row(f"city:{city_id}")])
         rows, page, pages = self._page_rows(
             listings, page,
             lambda l: [(f"{category_emoji(l.get('category_slug'))} "
                         f"{'✅ ' if l.get('is_verified') else ''}"
-                        f"{truncate(l['title'], 42)} — {l['price_stars']} ⭐",
+                        f"{truncate(l['title'], 42)} — {self.price_label(l)}",
                         f"listing:{l['id']}")],
             lambda pg: f"cat:{city_id}:{category_id}:{pg}")
-        rows.append([("✨➕ Добавить место", add_data)])
+        rows.append([("✨ Добавить товар или место", add_data)])
         rows.append(self.back_row(f"city:{city_id}"))
         self.send(chat_id,
                   f"{crumb}\n\n📍 <b>Места ({len(listings)}):</b> нажмите "
                   "карточку, чтобы посмотреть фото и описание 👀", rows)
+
+    @staticmethod
+    def price_label(listing: dict) -> str:
+        if listing.get("is_free"):
+            return "🎁 бесплатно"
+        if listing.get("product_type") in ("physical", "service"):
+            amount = listing.get("price_amount") or ""
+            currency = listing.get("price_currency") or ""
+            return f"{amount} {currency}".strip() or f"{listing['price_stars']} ⭐"
+        return f"{listing['price_stars']} ⭐"
 
     def listing_visible(self, listing: dict | None) -> bool:
         if not listing:
@@ -873,9 +1131,15 @@ class Bot:
                           f"({' · '.join(notes)})")
         else:
             price_text = f"{price} ⭐"
+        if listing.get("is_free"):
+            price_text = "🎁 бесплатно"
         button_price = f"{discounted} ⭐"
-        author = ("@" + listing["author_username"]) if listing["author_username"] \
-            else listing["author_name"]
+        # Contact with the author is only through the bot (Law): no
+        # username / social links on cards.
+        author = ("автор (связь через бота) · "
+                  + ("✅ Верифицированный продавец"
+                     if listing.get("author_verified")
+                     else "⏳ Не верифицирован"))
         verified_line = (self.t("verified", chat_id)
                          if listing.get("is_verified")
                          else self.t("unverified", chat_id))
@@ -888,6 +1152,9 @@ class Bot:
             details_lines.append(f"🥾 Сложность дороги: {esc(listing['difficulty'])}")
         if listing.get("access_status"):
             details_lines.append(f"🚪 Статус доступа: {esc(listing['access_status'])}")
+        details_lines += [esc(line) for line in
+                          plugin_engine.card_lines(self.plugins, self,
+                                                   listing)]
         details_text = ("\n" + "\n".join(details_lines)) if details_lines else ""
         caption = (
             f"📍 <b>{esc(listing['title'])}</b>\n"
@@ -900,16 +1167,64 @@ class Bot:
             f"{esc(listing['category_name'])} · "
             f"{rating_text(*self.db.listing_rating(listing['id']))}\n"
             f"👤 Автор: {esc(author)}"
-            + (f"\n📸 Instagram: <a href='{instagram_url(listing.get('author_instagram') or '')}'>"
-               f"@{esc(normalize_instagram(listing.get('author_instagram') or ''))}</a>"
-               if normalize_instagram(listing.get('author_instagram') or "") else "")
             + f"{details_text}"
             + f"\n\n{esc(truncate(listing['description'], 600))}"
             + (f"\n\n{self.t('published', chat_id)}: {esc(published)}" if published else "")
             + (f" · ⭐ последний отзыв: {esc(last_review)}" if last_review
                else " · ⭐ отзывов пока нет")
-            + f"\n{self.t('price_coords', chat_id)}: {price_text}"
+            + (f"\n💰 Цена: {price_text}" if listing.get("is_free")
+               or not is_digital_listing(listing)
+               else f"\n{self.t('price_coords', chat_id)}: {price_text}")
         )
+        if listing.get("is_escrow"):
+            caption += (f"\n\n🔒 <b>Сделка с гарантией (эскроу)</b>\n"
+                        f"{listing['price_stars']} ⭐ заморозятся на счёте "
+                        "площадки и уйдут продавцу только после вашего "
+                        "подтверждения. Stars физически на балансе бота, "
+                        "холд — внутренний учёт площадки; вывод продавцу "
+                        "по обычным правилам."
+                        + ("\n🔐 После оплаты откроется секретная выдача "
+                           "(фото, адрес, код)." if listing.get("secret_text")
+                           or listing.get("secret_photo") else ""))
+            if listing["author_id"] == user["id"]:
+                rows = [[("🔒 Это ваше объявление с гарантией", "menu")]]
+            else:
+                rows = [[(f"🔒 Купить с гарантией · "
+                          f"{listing['price_stars']} ⭐",
+                          f"escrow_buy:{listing['id']}")]]
+            rows += self.write_author_row(listing, user)
+            rows.append(self.back_row())
+            photos = listing["photos"]
+            try:
+                if photos:
+                    self.send_photo_tracked(chat_id, photos[0], caption, rows)
+                else:
+                    self.send(chat_id, caption, rows)
+            except TelegramError:
+                self.send(chat_id, caption, rows)
+            return
+        if listing.get("is_free"):
+            caption += ("\n\n🎁 Отдам бесплатно, самовывоз рядом. "
+                        "Точный адрес — только после договорённости "
+                        "через бота, личные контакты не показываем.")
+            if listing["author_id"] == user["id"]:
+                rows = [[("✅ Отметить «забрано»",
+                          f"claim_taken:{listing['id']}")]]
+            else:
+                rows = [[("🎁 Забрать", f"claim:{listing['id']}")]]
+            rows.append([("📍 Что рядом со мной", "nearby"),
+                         ("🎁 Ещё бесплатно", "free_list")])
+            rows += self.write_author_row(listing, user)
+            rows.append(self.back_row())
+            photos = listing["photos"]
+            try:
+                if photos:
+                    self.send_photo_tracked(chat_id, photos[0], caption, rows)
+                else:
+                    self.send(chat_id, caption, rows)
+            except TelegramError:
+                self.send(chat_id, caption, rows)
+            return
         if not is_digital_listing(listing):
             amount = listing.get("price_amount") or str(listing["price_stars"])
             currency = listing.get("price_currency") or "USD"
@@ -926,19 +1241,14 @@ class Bot:
                 [("⭐ Отзывы", f"reviews_listing:{listing['id']}"),
                  ("👤 Другие места автора", f"author:{listing['author_id']}")],
             ]
-            author_socials = {f: listing.get(f"author_{f}") or ""
-                              for f in SOCIAL_FIELDS}
-            sbuttons = social_buttons(author_socials)
-            for i in range(0, len(sbuttons), 2):
-                rows.append(sbuttons[i:i + 2])
+            rows += self.write_author_row(listing, user)
             rows.append(self.back_row(
                 f"cat:{listing['city_id']}:{listing['category_id'] or 0}"
                 if listing["city_id"] else "menu"))
             photos = listing["photos"]
             try:
                 if photos:
-                    self.api.send_photo(chat_id, photos[0], caption,
-                                        inline_keyboard(rows))
+                    self.send_photo_tracked(chat_id, photos[0], caption, rows)
                 else:
                     self.send(chat_id, caption, rows)
             except TelegramError:
@@ -949,11 +1259,7 @@ class Bot:
             [("⭐ Отзывы о месте", f"reviews_listing:{listing['id']}"),
              ("👤 Другие места автора", f"author:{listing['author_id']}")],
         ]
-        author_socials = {f: listing.get(f"author_{f}") or ""
-                          for f in SOCIAL_FIELDS}
-        sbuttons = social_buttons(author_socials)
-        for i in range(0, len(sbuttons), 2):
-            rows.append(sbuttons[i:i + 2])
+        rows += self.write_author_row(listing, user)
         rows.append(self.back_row(
             f"cat:{listing['city_id']}:{listing['category_id'] or 0}"
             if listing["city_id"] else "menu"))
@@ -971,7 +1277,7 @@ class Bot:
                 self.api.send_media_group(chat_id, photos, caption)
                 self.send(chat_id, "Нажмите «Купить», чтобы открыть координаты:", rows)
             elif len(photos) == 1:
-                self.api.send_photo(chat_id, photos[0], caption, inline_keyboard(rows))
+                self.send_photo_tracked(chat_id, photos[0], caption, rows)
             else:
                 self.send(chat_id, caption, rows)
         except TelegramError:
@@ -987,31 +1293,1049 @@ class Bot:
                              "🌱 У автора пока нет опубликованных мест.",
                              [self.back_row()])
         author = listings[0]
-        name = ("@" + author["author_username"]) if author["author_username"] \
-            else author["author_name"]
+        name = "автора"
         rows, page, pages = self._page_rows(
             listings, page,
             lambda l: [(f"{category_emoji(l.get('category_slug'))} "
                         f"{'✅ ' if l.get('is_verified') else ''}"
-                        f"{truncate(l['title'], 42)} — {l['price_stars']} ⭐",
+                        f"{truncate(l['title'], 42)} — {self.price_label(l)}",
                         f"listing:{l['id']}")],
             lambda pg: f"author:{author_id}:{pg}")
-        author_socials = {f: author.get(f"author_{f}") or ""
-                          for f in SOCIAL_FIELDS}
-        sbuttons = social_buttons(author_socials)
-        for i in range(0, len(sbuttons), 2):
-            rows.append(sbuttons[i:i + 2])
         rows.append(self.back_row())
-        ig = normalize_instagram(author.get("author_instagram") or "") or ""
-        ig_line = (f"\n📸 Instagram: <a href='{instagram_url(ig)}'>@{esc(ig)}</a>" if ig else "")
-        self.send(chat_id, f"👤 <b>Места автора {esc(name)}</b> "
-                  f"({len(listings)}):{ig_line}", rows)
+        rows.insert(0, [("✉️ Написать автору", f"write_author:{author_id}:0")])
+        self.send(chat_id, f"👤 <b>Места автора</b> ({len(listings)}).\n"
+                  "Связь с автором — только через бота.", rows)
 
+
+    def write_author_row(self, listing: dict, user: dict) -> list:
+        if listing["author_id"] == user["id"]:
+            return []
+        heart = "❤️ В избранном" if self.db.is_favorite(
+            user["id"], listing["id"]) else "❤️ В избранное"
+        rows = [[("✉️ Написать автору",
+                  f"write_author:{listing['author_id']}:{listing['id']}"),
+                 ("⚠️ Пожаловаться",
+                  f"report:listing:{listing['id']}:{listing['author_id']}")],
+                [(heart, f"favorite:{listing['id']}"),
+                 ("👤 Подписаться на автора",
+                  f"subscribe_author:{listing['author_id']}")]]
+        if not listing.get("is_free"):
+            rows.append([("💬 Предложить свою цену",
+                          f"offer:{listing['id']}")])
+        if listing.get("product_type") in ("physical", "service") \
+                or listing.get("is_free"):
+            hold = self.db.active_hold(listing["id"])
+            if hold and hold["user_id"] != user["id"]:
+                rows.append([("⏳ В резерве (48ч)", "menu")])
+            elif not hold:
+                rows.append([("⏳ Резерв на 48ч", f"hold:{listing['id']}")])
+        for similar in self.db.similar_listings(listing, 3):
+            rows.append([(truncate(
+                f"🔁 {similar['title']} · {self.price_label(similar)}",
+                64), f"listing:{similar['id']}")])
+        return rows
+
+    # ----------------------------------------------------- relay messages
+    def show_messages(self, chat_id: int, user: dict):
+        self.set_context(chat_id, "messages")
+        conversations = self.db.conversations_of(user["id"])
+        if not conversations:
+            return self.send(
+                chat_id,
+                "💬 <b>Сообщения</b>\nПока пусто. Написать автору можно "
+                "кнопкой в карточке — связь только через бота, username "
+                "не раскрывается.",
+                [self.back_row()])
+        rows = []
+        for conv in conversations[:10]:
+            title = conv.get("listing_title") or "Диалог"
+            rows.append([(truncate(
+                f"💬 {truncate(title, 36)} · "
+                f"{truncate(conv.get('last_text') or '', 24)}", 64),
+                f"thread:{conv['id']}")])
+        rows.append(self.back_row())
+        self.send(chat_id, "💬 <b>Сообщения</b>\nДиалоги через бота, "
+                  "без раскрытия username:", rows)
+
+    def show_thread(self, chat_id: int, user: dict, conversation_id: int):
+        conv = self.db.conversation(conversation_id)
+        if not conv or user["id"] not in (conv["user_a_id"],
+                                          conv["user_b_id"]):
+            return self.send(chat_id, "Диалог не найден.", [self.back_row()])
+        self.set_context(chat_id, f"thread:{conversation_id}")
+        lines = [f"💬 <b>{esc(conv.get('listing_title') or 'Диалог')}</b>"]
+        for message in self.db.relay_messages(conversation_id):
+            who = "Вы" if message["sender_id"] == user["id"] else "Собеседник"
+            lines.append(f"<b>{who}:</b> {esc(message['text'])}")
+        if len(lines) == 1:
+            lines.append("Сообщений пока нет — напишите первым.")
+        other_id = (conv["user_b_id"] if user["id"] == conv["user_a_id"]
+                    else conv["user_a_id"])
+        rows = [[("✉️ Ответить", f"relay_reply:{conversation_id}")],
+                [("⚠️ Пожаловаться",
+                  f"report:conversation:{conversation_id}:{other_id}")],
+                [("⛔ Заблокировать собеседника",
+                  f"relay_block:{other_id}")],
+                [("🔙 Сообщения", "messages"), ("🏠 Меню", "menu")]]
+        self.send(chat_id, "\n".join(lines), rows)
+
+    def start_relay(self, chat_id: int, user: dict, other_id: int,
+                    listing_id: int = 0):
+        if other_id == user["id"]:
+            return self.send(chat_id, "🙂 Это вы сами.", [self.back_row()])
+        other = self.db.one("SELECT * FROM users WHERE id = ?", (other_id,))
+        if not other:
+            return self.send(chat_id, "Автор не найден.", [self.back_row()])
+        if self.db.is_blocked_between(user["id"], other_id):
+            return self.send(chat_id, "⛔ Диалог заблокирован.",
+                             [self.back_row()])
+        conv = self.db.get_or_create_conversation(
+            user["id"], other_id, listing_id or None)
+        self.states[user["telegram_id"]] = {
+            "step": "relay_text", "conversation_id": conv["id"]}
+        self.send(chat_id,
+                  "✉️ Напишите сообщение автору одним сообщением. Оно "
+                  "придёт от бота, ваш username не раскроется. "
+                  "«отмена» — назад.")
+
+    def send_relay(self, chat_id: int, user: dict, conversation_id: int,
+                   text: str):
+        conv = self.db.conversation(conversation_id)
+        if not conv or user["id"] not in (conv["user_a_id"],
+                                          conv["user_b_id"]):
+            return self.send(chat_id, "Диалог не найден.", [self.back_row()])
+        other_id = (conv["user_b_id"] if user["id"] == conv["user_a_id"]
+                    else conv["user_a_id"])
+        if self.db.is_blocked_between(user["id"], other_id):
+            return self.send(chat_id, "⛔ Диалог заблокирован.",
+                             [self.back_row()])
+        if self.rate_limited(user["telegram_id"], "relay",
+                             limit=20, window=3600):
+            return self.send(chat_id, "⏳ Лимит сообщений на час исчерпан "
+                             "(анти-спам).", [self.back_row()])
+        clean = redact_coordinates(text.strip()[:2000])
+        if not clean:
+            return self.send(chat_id, "Сообщение пустое.", [self.back_row()])
+        self.db.add_relay_message(conversation_id, user["id"], clean)
+        other_tg = (conv["user_b_telegram_id"]
+                    if user["id"] == conv["user_a_id"]
+                    else conv["user_a_telegram_id"])
+        try:
+            self.api.send_message(
+                other_tg,
+                f"💬 <b>Новое сообщение</b>"
+                + (f" по «{esc(conv['listing_title'])}»"
+                   if conv.get("listing_title") else "")
+                + f":\n{esc(clean)}\n\nОтвет — кнопкой ниже, через бота.",
+                inline_keyboard([
+                    [("✉️ Ответить", f"relay_reply:{conversation_id}")],
+                    [("💬 Все сообщения", "messages")],
+                ]))
+        except TelegramError:
+            pass
+        self.send(chat_id, "✉️ Отправлено через бота.",
+                  [[("💬 Сообщения", "messages")], self.back_row()],
+                  edit=False)
+
+    # ------------------------------------- verification, reports, top
+    def verified_badge(self, user_row: dict | None) -> str:
+        if user_row and user_row.get("is_verified"):
+            return "✅ Верифицированный продавец"
+        return "⏳ Не верифицирован"
+
+    def show_verification(self, chat_id: int, user: dict):
+        self.set_context(chat_id, "verification")
+        fresh = self.db.one("SELECT * FROM users WHERE id = ?",
+                            (user["id"],)) or user
+        pricing = promo_engine.verification_price(self.db, self.config)
+        request = self.db.latest_verification_request(user["id"])
+        lines = ["✅ <b>Верификация продавца</b>",
+                 f"Ваш статус: {self.verified_badge(fresh)}"]
+        if fresh.get("is_verified"):
+            lines.append("Бейдж уже показывается в профиле и карточках.")
+            return self.send(chat_id, "\n".join(lines), [self.back_row()])
+        if pricing["price_stars"] == 0:
+            lines.append(f"Сейчас бесплатно по акции"
+                         + (f" (до {pricing['until']})" if pricing["until"]
+                            else "") + ".")
+        elif pricing["tier"] != "full":
+            lines.append(
+                f"Сейчас {pricing['price_stars']} ⭐ вместо "
+                f"{pricing['full_price_stars']} ⭐ ({pricing['label']}"
+                + (f", до {pricing['until']}" if pricing["until"] else "")
+                + ").")
+        else:
+            lines.append(f"Цена: {pricing['price_stars']} ⭐.")
+        lines.append(
+            "Заявка: кто вы, соцсети, ссылки/описание документов. "
+            "Паспорта и сканы в бот не загружайте — только ссылки и "
+            "описание. Оплата не гарантирует одобрение; при отказе "
+            "возврат по правилам площадки.")
+        if request and request["status"] in ("pending_payment",
+                                             "pending_review"):
+            lines.append("⏳ Ваша заявка уже на рассмотрении/ожидает оплаты.")
+        rows = [[("✅ Подать заявку", "verification_start")],
+                self.back_row()]
+        self.send(chat_id, "\n".join(lines), rows)
+
+    def start_verification(self, chat_id: int, user: dict):
+        fresh = self.db.one("SELECT * FROM users WHERE id = ?",
+                            (user["id"],)) or user
+        if fresh.get("is_verified"):
+            return self.show_verification(chat_id, user)
+        self.states[user["telegram_id"]] = {
+            "step": "verification_about", "draft": {}}
+        self.send(chat_id, "✅ <b>Заявка на верификацию</b>\n"
+                  "1/3 Кто вы? Одним сообщением: имя/бренд, чем продаёте. "
+                  "«отмена» — назад.")
+
+    def finish_verification(self, chat_id: int, user: dict):
+        state = self.states.pop(user["telegram_id"], {}) or {}
+        draft = state.get("draft") or {}
+        pricing = promo_engine.verification_price(self.db, self.config)
+        request = self.db.create_verification_request(
+            user["id"], draft.get("about", ""), draft.get("socials", ""),
+            draft.get("docs_links", ""), pricing["price_stars"])
+        if pricing["price_stars"] <= 0:
+            self.send(chat_id,
+                      "✅ Заявка отправлена на модерацию (бесплатно по "
+                      "акции). Бейдж появится после одобрения.",
+                      [self.back_row()], edit=False)
+            self.notify_owner(f"✅ Новая заявка на верификацию "
+                              f"№{request['id']} (бесплатно).")
+            return
+        payload = json.dumps({"kind": "verification",
+                              "request_id": request["id"]})
+        try:
+            self.api.send_stars_invoice(
+                chat_id, title="Верификация продавца",
+                description=(f"{pricing['price_stars']} ⭐ "
+                             f"({pricing['label']}). Оплата не гарантирует "
+                             "одобрение; при отказе возврат по правилам."),
+                payload=payload, amount_stars=pricing["price_stars"])
+        except TelegramError as exc:
+            self.send(chat_id, f"Не удалось создать счёт: {esc(exc)}",
+                      [self.back_row()])
+
+    def handle_verification_payment(self, chat_id: int, user: dict,
+                                    payment: dict, payload: dict):
+        try:
+            request = self.db.verification_request(
+                int(payload.get("request_id", 0)))
+        except (ValueError, TypeError):
+            request = None
+        if not request or request["user_id"] != user["id"]:
+            return self.send(chat_id, "Оплата верификации получена, но "
+                             "заявка не найдена. Напишите в /paysupport.",
+                             [self.back_row()])
+        if int(payment.get("total_amount", 0)) != request["price_stars"] \
+                or payment.get("currency") not in (None, "XTR"):
+            return self.send(chat_id, "Сумма оплаты верификации не "
+                             "совпадает. Напишите в /paysupport.",
+                             [self.back_row()])
+        charge_id = payment.get("telegram_payment_charge_id") or ""
+        if not self.db.mark_verification_paid(request["id"], charge_id):
+            return self.send(chat_id, "Эта заявка уже оплачена или закрыта.",
+                             [self.back_row()])
+        self.notify_owner(f"✅ Заявка на верификацию №{request['id']} "
+                          f"оплачена ({request['price_stars']} ⭐).")
+        self.send(chat_id, "⭐ Оплата получена. Заявка на модерации; "
+                  "бейдж — после одобрения. Оплата не гарантирует "
+                  "одобрение.", [self.back_row()], edit=False)
+
+    def notify_owner(self, text: str):
+        if self.config.owner_telegram_id:
+            try:
+                self.api.send_message(self.config.owner_telegram_id, text)
+            except TelegramError:
+                pass
+        self.log(text)
+
+    REPORT_CATEGORIES = {
+        "fraud": ("🚨 Мошенничество", 0),
+        "wrong": ("📍 Неверные координаты/описание", 1),
+        "spam": ("📢 Спам", 2),
+        "abuse": ("🤬 Оскорбления", 2),
+        "other": ("❓ Другое", 3),
+    }
+
+    def start_report(self, chat_id: int, user: dict, target_type: str,
+                     target_id: int, target_user_id: int = 0):
+        rows = [[(label, f"report_cat:{target_type}:{target_id}:"
+                          f"{target_user_id}:{slug}")]
+                for slug, (label, _p) in self.REPORT_CATEGORIES.items()]
+        rows.append(self.back_row())
+        self.send(chat_id, "⚠️ <b>Пожаловаться</b>\nЧто случилось?", rows)
+
+    def ask_report_text(self, chat_id: int, user: dict, target_type: str,
+                        target_id: int, target_user_id: int, category: str):
+        if category not in self.REPORT_CATEGORIES:
+            category = "other"
+        self.states[user["telegram_id"]] = {
+            "step": "report_text", "target_type": target_type,
+            "target_id": target_id, "target_user_id": target_user_id,
+            "category": category}
+        self.send(chat_id, "⚠️ Опишите проблему одним сообщением. "
+                  "«отмена» — назад.")
+
+    def finish_report(self, chat_id: int, user: dict, text: str):
+        state = self.states.pop(user["telegram_id"], {}) or {}
+        category = state.get("category") or "other"
+        _label, priority = self.REPORT_CATEGORIES.get(
+            category, self.REPORT_CATEGORIES["other"])
+        target_user_id = state.get("target_user_id") or None
+        report = self.db.create_report(
+            user["id"], state.get("target_type") or "listing",
+            state.get("target_id") or 0, target_user_id, category,
+            priority, redact_coordinates(text.strip()[:2000]))
+        if priority == 0:
+            self.notify_owner(
+                f"🚨 <b>Критичная жалоба №{report['id']}</b> "
+                f"({esc(state.get('target_type') or '')} "
+                f"#{state.get('target_id') or 0}): "
+                f"{esc(report['text'][:300])}")
+        self.send(chat_id, "⚠️ Жалоба отправлена модерации. Спасибо!",
+                  [self.back_row()], edit=False)
+
+    def show_top(self, chat_id: int, user: dict):
+        self.set_context(chat_id, "top")
+        rows = []
+        lines = ["🔥 <b>Топ объявлений</b>",
+                 "По продажам, рейтингу и просмотрам. Цвет кнопок "
+                 "Telegram менять не даёт — бейджи эмодзи: 🔥 топ, "
+                 "💎 продвинуто, ⭐ рейтинг."]
+        now = now_iso()
+        for index, listing in enumerate(
+                self.db.top_listings(self.catalog_shop_id, 10), 1):
+            promoted = bool(listing.get("promoted_until")
+                            and listing["promoted_until"] > now)
+            badge = "💎" if promoted else ("🔥" if index <= 3 else "⭐")
+            verified = " ✅" if listing.get("author_verified") else ""
+            lines.append(
+                f"{index}. {badge} {esc(truncate(listing['title'], 44))}"
+                f"{verified} — {self.price_label(listing)} · "
+                f"продаж {listing['sales_count']} · "
+                f"★{float(listing['avg_rating'] or 0):.1f} · "
+                f"👀{listing['views_count']}")
+            rows.append([(truncate(
+                f"{badge} {listing['title']} · "
+                f"{self.price_label(listing)}", 64),
+                f"listing:{listing['id']}")])
+        if not rows:
+            lines.append("Пока пусто — станьте первым в топе.")
+        rows.append([("💎 Продвинуть своё объявление", "promote_start")])
+        rows.append(self.back_row())
+        self.send(chat_id, "\n".join(lines), rows)
+
+    def promotion_price(self) -> tuple[int, int]:
+        try:
+            price = int(self.db.get_setting(
+                "promotion_price_stars", "500") or 500)
+        except (TypeError, ValueError):
+            price = 500
+        try:
+            days = int(self.db.get_setting("promotion_days", "7") or 7)
+        except (TypeError, ValueError):
+            days = 7
+        return max(1, price), max(1, min(days, 365))
+
+    def show_promote(self, chat_id: int, user: dict):
+        price, days = self.promotion_price()
+        mine = [l for l in self.db.listings(
+            author_id=user["id"], status="approved",
+            shop_id=self.catalog_shop_id)]
+        if not mine:
+            return self.send(chat_id, "💎 У вас нет опубликованных "
+                             "объявлений для продвижения.",
+                             [self.back_row()])
+        rows = [[(truncate(f"💎 {l['title']}", 64),
+                  f"promote:{l['id']}")] for l in mine[:10]]
+        rows.append(self.back_row())
+        self.send(chat_id, f"💎 <b>Продвижение в топ</b>\n"
+                  f"{price} ⭐ за {days} дн. в начале раздела «🔥 Топ». "
+                  "Выберите объявление:", rows)
+
+    def start_promotion(self, chat_id: int, user: dict, listing_id: int):
+        listing = self.db.listing(listing_id)
+        if not listing or listing["author_id"] != user["id"] \
+                or listing["status"] != "approved":
+            return self.send(chat_id, "Объявление не найдено.",
+                             [self.back_row()])
+        price, days = self.promotion_price()
+        payload = json.dumps({"kind": "promotion",
+                              "listing_id": listing_id,
+                              "amount_stars": price, "days": days})
+        try:
+            self.api.send_stars_invoice(
+                chat_id, title="Продвижение в топ",
+                description=f"«{truncate(listing['title'], 60)}» — {days} "
+                            "дн. в начале раздела «Топ».",
+                payload=payload, amount_stars=price)
+        except TelegramError as exc:
+            self.send(chat_id, f"Не удалось создать счёт: {esc(exc)}",
+                      [self.back_row()])
+
+    def handle_promotion_payment(self, chat_id: int, user: dict,
+                                 payment: dict, payload: dict):
+        try:
+            listing = self.db.listing(int(payload.get("listing_id", 0)))
+            amount = int(payload.get("amount_stars", 0))
+            days = int(payload.get("days", 7))
+        except (ValueError, TypeError):
+            listing, amount, days = None, 0, 7
+        if not listing or listing["author_id"] != user["id"]:
+            return self.send(chat_id, "Оплата продвижения получена, но "
+                             "объявление не найдено. /paysupport",
+                             [self.back_row()])
+        if int(payment.get("total_amount", 0)) != amount \
+                or payment.get("currency") not in (None, "XTR"):
+            return self.send(chat_id, "Сумма продвижения не совпадает. "
+                             "/paysupport", [self.back_row()])
+        until = (datetime.now(timezone.utc)
+                 + timedelta(days=max(1, min(days, 365)))).isoformat()
+        charge_id = payment.get("telegram_payment_charge_id") or ""
+        if not self.db.mark_listing_promoted(listing["id"], until,
+                                             charge_id):
+            return self.send(chat_id, "Это продвижение уже оплачено.",
+                             [self.back_row()])
+        self.send(chat_id, f"💎 Готово: «{esc(listing['title'])}» в топе "
+                  f"до {until[:10]}.",
+                  [[("🔥 Топ", "top")], self.back_row()], edit=False)
+
+    # ------------------------------------------------- fast seller path
+    def start_quick(self, chat_id: int, user: dict, kind: str):
+        """Fast path in a few taps: title -> photo -> where -> price ->
+        delivery type -> preview -> moderation. Defaults everywhere,
+        optional steps skippable."""
+        if self.rate_limited(user["telegram_id"], "add",
+                             limit=10, window=3600):
+            return self.send(chat_id, "⏳ Лимит добавлений на час исчерпан.",
+                             [self.back_row()])
+        main_countries, _other = self.split_countries()
+        country = main_countries[0] if main_countries else None
+        slug = "goods" if kind == "seller" else "nature"
+        category = self.db.one(
+            "SELECT * FROM categories WHERE slug = ? AND shop_id IS NULL",
+            (slug,)) or self.db.one(
+            "SELECT * FROM categories WHERE shop_id IS NULL ORDER BY id")
+        draft = {"quick_kind": kind, "photos": [],
+                 "country_id": country["id"] if country else None,
+                 "category_id": category["id"] if category else None,
+                 "product_type": "physical" if kind == "seller"
+                 else "digital",
+                 "visibility": "main"}
+        self.states[user["telegram_id"]] = {
+            "step": "quick_title", "draft": draft}
+        label = ("🛍 Я продаю физические товары" if kind == "seller"
+                 else "🧭 Я автор мест")
+        self.send(chat_id, f"{label}\nБыстрый путь, несколько тапов.\n"
+                  "1/5 Что за товар? Название одним сообщением. "
+                  "«отмена» — назад.")
+
+    def quick_ask(self, chat_id: int, user: dict, step: str):
+        state = self.states[user["telegram_id"]]
+        state["step"] = step
+        draft = state["draft"]
+        if step == "quick_photo":
+            return self.send(chat_id, "2/5 Фото товара — пришлите фото "
+                             "или нажмите «Пропустить».",
+                             [[("⏭ Пропустить", "quick_skip")],
+                              [("❌ Отмена", "quick_cancel")]])
+        if step == "quick_where":
+            rows = [[("⏭ Пропустить", "quick_skip")],
+                    [("❌ Отмена", "quick_cancel")]]
+            self.send_location_request(
+                chat_id,
+                "3/5 Где товар? Поделитесь локацией кнопкой ниже или "
+                "напишите город текстом. Покупатели увидят только район "
+                "и примерное расстояние. ⚠️ Не делитесь домашним "
+                "адресом, если не хотите показывать его район.")
+            return self.send(chat_id, "Или пропустите:", rows)
+        if step == "quick_price":
+            return self.send(chat_id, "4/5 Цена? Число в Stars "
+                             "(например 500) или «0» — отдам бесплатно.")
+        if step == "quick_delivery":
+            if draft.get("is_free"):
+                draft["delivery"] = "pickup"
+                return self.quick_preview(chat_id, user)
+            rows = [
+                [("🔐 Платят за текст (секрет после оплаты)",
+                  "quick_delivery:secret_text")],
+                [("🖼 Платят за картинку (скрытое фото после оплаты)",
+                  "quick_delivery:secret_photo")],
+                [("🤝 Обычная продажа: самовывоз/доставка",
+                  "quick_delivery:pickup")],
+                [("🔒 Эскроу с гарантией", "quick_delivery:escrow")],
+                [("❌ Отмена", "quick_cancel")],
+            ]
+            return self.send(chat_id, "5/5 Как получить оплату/выдачу?",
+                             rows)
+        if step == "quick_secret":
+            what = ("секретный текст (адрес, код, инструкции)"
+                    if draft.get("delivery") == "secret_text"
+                    else "скрытое фото")
+            return self.send(chat_id, f"Пришлите {what}. Покупатель "
+                             "увидит это только после оплаты. В превью "
+                             "секрет не попадёт.")
+        return self.quick_preview(chat_id, user)
+
+    def quick_preview(self, chat_id: int, user: dict):
+        state = self.states[user["telegram_id"]]
+        state["step"] = "quick_preview"
+        draft = state["draft"]
+        delivery_labels = {
+            "secret_text": "🔐 платят за секретный текст",
+            "secret_photo": "🖼 платят за скрытую картинку",
+            "pickup": "🤝 самовывоз/доставка, связь через бота",
+            "escrow": "🔒 эскроу с гарантией",
+        }
+        price = ("🎁 бесплатно" if draft.get("is_free")
+                 else f"{draft.get('price_stars') or 0} ⭐")
+        lines = ["👀 <b>Предпросмотр</b>",
+                 f"📦 {esc(draft.get('title') or '')}",
+                 f"💰 {price}",
+                 f"📍 {esc(draft.get('locality_name') or 'район не указан')}",
+                 delivery_labels.get(draft.get("delivery") or "pickup",
+                                     "🤝 самовывоз"),
+                 "⏳ Публикация — после модерации."]
+        rows = [[("✅ Опубликовать на модерацию", "quick_publish")],
+                [("❌ Отмена", "quick_cancel")]]
+        self.send(chat_id, "\n".join(lines), rows)
+
+    def quick_publish(self, chat_id: int, user: dict):
+        state = self.states.get(user["telegram_id"]) or {}
+        draft = state.get("draft") or {}
+        delivery = draft.get("delivery") or "pickup"
+        if draft.get("is_free"):
+            draft["product_type"] = "physical"
+            draft["price_stars"] = 0
+            category = self.db.one(
+                "SELECT * FROM categories WHERE slug = 'free' "
+                "AND shop_id IS NULL")
+            if category:
+                draft["category_id"] = category["id"]
+        elif delivery in ("secret_text", "secret_photo"):
+            # Paid secret delivery is a digital Stars product.
+            draft["product_type"] = "digital"
+            draft.setdefault("coordinates_text", "")
+            if not draft.get("coordinates_text"):
+                draft["coordinates_text"] = (
+                    f"{draft['latitude']:.6f}, {draft['longitude']:.6f}"
+                    if draft.get("latitude") is not None
+                    else "секретная выдача после оплаты")
+            draft["wants_secret"] = 1
+        elif delivery == "escrow":
+            draft["product_type"] = "service"
+            draft["is_escrow"] = 1
+            category = self.db.one(
+                "SELECT * FROM categories WHERE slug = 'rent' "
+                "AND shop_id IS NULL")
+            if category:
+                draft["category_id"] = category["id"]
+        else:
+            draft["product_type"] = "physical"
+            draft["price_amount"] = str(draft.get("price_stars") or "")
+            draft["price_currency"] = "Stars"
+        draft.setdefault("description", draft.get("title") or "")
+        draft.setdefault("district", draft.get("locality_name", ""))
+        return self.finish_add_listing(chat_id, user, draft)
+
+    # --------------------------- favorites, search, offers, holds
+    def notify_user(self, telegram_id: int, text: str, rows=None) -> bool:
+        """Anti-spam: per-user hourly cap + profile switch (checked in
+        the DB queries that select recipients)."""
+        if self.rate_limited(int(telegram_id), "notify",
+                             limit=10, window=3600):
+            return False
+        try:
+            self.api.send_message(
+                int(telegram_id), text,
+                inline_keyboard(rows) if rows else None)
+            return True
+        except TelegramError:
+            return False
+
+    def notify_new_listing(self, listing: dict):
+        """Saved-search + author-subscription notifications."""
+        if not listing or listing.get("status") != "approved":
+            return
+        text = (f"🔔 <b>Новое объявление</b>\n"
+                f"{esc(truncate(listing['title'], 80))} — "
+                f"{self.price_label(listing)}")
+        rows = [[("👀 Открыть", f"listing:{listing['id']}")]]
+        seen: set[int] = set()
+        for match in self.db.saved_search_matches(listing):
+            if match["telegram_id"] in seen:
+                continue
+            seen.add(match["telegram_id"])
+            self.notify_user(match["telegram_id"],
+                             text + "\nПо вашему сохранённому поиску.",
+                             rows)
+        for subscriber in self.db.subscribers_of(listing["author_id"]):
+            if subscriber["telegram_id"] in seen:
+                continue
+            seen.add(subscriber["telegram_id"])
+            self.notify_user(subscriber["telegram_id"],
+                             text + "\nАвтор, на которого вы подписаны.",
+                             rows)
+
+    def notify_price_drop(self, listing: dict, old_price: int):
+        if not listing or int(listing.get("price_stars") or 0) >= old_price:
+            return
+        for fan in self.db.favorite_users(listing["id"]):
+            self.notify_user(
+                fan["telegram_id"],
+                f"❤️ <b>Цена снизилась</b>\n"
+                f"{esc(truncate(listing['title'], 80))}: "
+                f"{old_price} ⭐ → {listing['price_stars']} ⭐",
+                [[("👀 Открыть", f"listing:{listing['id']}")]])
+
+    def show_favorites(self, chat_id: int, user: dict):
+        self.set_context(chat_id, "favorites")
+        favorites = self.db.favorites_of(user["id"])
+        rows = [[(truncate(f"❤️ {l['title']} · {self.price_label(l)}", 64),
+                  f"listing:{l['id']}")] for l in favorites[:10]]
+        rows.append(self.back_row())
+        text = ("❤️ <b>Избранное</b>\n"
+                + ("Пока пусто — сердечко на карточке добавит сюда. "
+                   "О снижении цены сообщим."
+                   if not favorites else
+                   "О снижении цены сообщим уведомлением."))
+        self.send(chat_id, text, rows)
+
+    def show_saved_searches(self, chat_id: int, user: dict):
+        self.set_context(chat_id, "saved_searches")
+        searches = self.db.saved_searches_of(user["id"])
+        lines = ["🔔 <b>Сохранённый поиск</b>",
+                 "Сообщим, когда появится подходящее объявление."]
+        rows = []
+        for search in searches:
+            label = " · ".join(filter(None, [
+                search.get("city_name"), search.get("category_name"),
+                search.get("keyword")])) or "всё новое"
+            lines.append(f"• {esc(label)}")
+            rows.append([(f"🗑 {truncate(label, 40)}",
+                          f"saved_search_delete:{search['id']}")])
+        rows.append([("➕ Сообщи, когда появится (ключевое слово)",
+                      "saved_search_add")])
+        rows.append(self.back_row())
+        self.send(chat_id, "\n".join(lines), rows)
+
+    def start_offer(self, chat_id: int, user: dict, listing_id: int):
+        listing = self.db.listing(listing_id)
+        if not listing or listing["status"] != "approved" \
+                or listing["author_id"] == user["id"] \
+                or listing.get("is_free"):
+            return self.send(chat_id, "Торг недоступен для этого "
+                             "объявления.", [self.back_row()])
+        self.states[user["telegram_id"]] = {
+            "step": "offer_amount", "listing_id": listing_id}
+        self.send(chat_id, f"💬 <b>Предложить свою цену</b>\n"
+                  f"«{esc(truncate(listing['title'], 60))}» сейчас "
+                  f"{self.price_label(listing)}. Ваша цена в Stars "
+                  "числом? «отмена» — назад.")
+
+    def finish_offer(self, chat_id: int, user: dict, listing_id: int,
+                     amount: int):
+        listing = self.db.listing(listing_id)
+        if not listing or amount <= 0:
+            return self.send(chat_id, "Цена должна быть больше нуля.",
+                             [self.back_row()])
+        if self.rate_limited(user["telegram_id"], "offer",
+                             limit=10, window=3600):
+            return self.send(chat_id, "⏳ Лимит предложений на час "
+                             "исчерпан.", [self.back_row()])
+        offer = self.db.create_offer(listing_id, user["id"], amount)
+        seller = self.db.one(
+            "SELECT telegram_id, notify_enabled FROM users WHERE id = ?",
+            (listing["author_id"],))
+        if seller:
+            self.notify_user(
+                seller["telegram_id"],
+                f"💬 <b>Предложение цены</b>\n"
+                f"«{esc(truncate(listing['title'], 60))}»: покупатель "
+                f"предлагает {amount} ⭐ (сейчас "
+                f"{self.price_label(listing)}). Срок — 48 часов.",
+                [[("✅ Принять", f"offer_accept:{offer['id']}"),
+                  ("❌ Отклонить", f"offer_reject:{offer['id']}")],
+                 [("↩️ Контрпредложение",
+                   f"offer_counter:{offer['id']}")]])
+        self.send(chat_id, f"💬 Предложение {amount} ⭐ отправлено "
+                  "продавцу. Ответ придёт уведомлением.",
+                  [self.back_row()], edit=False)
+
+    def accept_offer(self, chat_id: int, user: dict, offer_id: int,
+                     counter: bool = False):
+        offer = self.db.offer(offer_id)
+        if not offer:
+            return self.send(chat_id, "Предложение не найдено.",
+                             [self.back_row()])
+        is_seller = offer["author_id"] == user["id"]
+        is_buyer = offer["buyer_id"] == user["id"]
+        if counter and not is_buyer:
+            return self.send(chat_id, "Контрпредложение принимает "
+                             "покупатель.", [self.back_row()])
+        if not counter and not is_seller:
+            return self.send(chat_id, "Принимает только продавец.",
+                             [self.back_row()])
+        amount = offer["counter_stars"] if counter \
+            else offer["amount_stars"]
+        listing = self.db.listing(offer["listing_id"])
+        if not listing or listing["status"] != "approved":
+            return self.send(chat_id, "Объявление недоступно.",
+                             [self.back_row()])
+        try:
+            order = self.db.create_order(
+                buyer_id=offer["buyer_id"], listing_id=listing["id"],
+                amount_stars=int(amount), ttl_minutes=48 * 60,
+                shop_id=listing.get("shop_id"),
+                list_price_stars=int(listing["price_stars"]))
+        except (ValueError, TypeError):
+            return self.send(chat_id, "Не удалось создать заказ по "
+                             "принятой цене.", [self.back_row()])
+        decided = self.db.decide_offer(
+            offer_id, "accepted", counter_stars=offer["counter_stars"],
+            order_id=order["id"])
+        if not decided:
+            return self.send(chat_id, "Предложение уже закрыто или "
+                             "истекло.", [self.back_row()])
+        payload = json.dumps({"order_id": order["id"],
+                              "listing_id": listing["id"]})
+        try:
+            self.api.send_stars_invoice(
+                offer["buyer_telegram_id"],
+                title=truncate(listing["title"], 32) or "Сделка",
+                description=f"Принятая цена {amount} ⭐. Счёт действует "
+                            "48 часов.",
+                payload=payload, amount_stars=int(amount))
+        except TelegramError:
+            self.notify_user(
+                offer["buyer_telegram_id"],
+                f"✅ Цена {amount} ⭐ принята, но счёт не создался — "
+                "откройте карточку и нажмите «Купить».",
+                [[("👀 Карточка", f"listing:{listing['id']}")]])
+        self.send(chat_id, f"✅ Цена {amount} ⭐ принята, покупателю "
+                  "отправлен персональный счёт на 48 часов.",
+                  [self.back_row()], edit=False)
+
+    def claim_free(self, chat_id: int, user: dict, listing_id: int):
+        listing = self.db.listing(listing_id)
+        if not self.listing_visible(listing):
+            return self.send(chat_id, "Карточка недоступна.", [self.back_row()])
+        claim, error = self.db.create_free_claim(listing_id, user["id"])
+        if error:
+            return self.send(chat_id, f"🎁 {error}", [self.back_row()])
+        seller = self.db.one("SELECT * FROM users WHERE id = ?",
+                             (listing["author_id"],))
+        if seller and seller.get("telegram_id"):
+            try:
+                self.api.send_message(
+                    seller["telegram_id"],
+                    f"🎁 <b>Хотят забрать:</b> «{esc(listing['title'])}»\n"
+                    "Личные контакты не показываем — ответьте через бота "
+                    "и договоритесь о месте/времени. Точный домашний адрес "
+                    "лучше не отправлять, встретьтесь в публичном месте.",
+                    inline_keyboard([
+                        [("💬 Ответить через бота",
+                          f"claim_reply:{claim['id']}")],
+                        [("✅ Отметить «забрано»",
+                          f"claim_taken:{listing['id']}")],
+                    ]))
+            except TelegramError:
+                pass
+        self.send(chat_id,
+                  "🎁 <b>Заявка отправлена продавцу через бота.</b>\n"
+                  "Он ответит здесь же. Точный адрес самовывоза — только "
+                  "после договорённости.",
+                  [[("📍 Что рядом со мной", "nearby")], self.back_row()],
+                  edit=False)
+
+    def mark_taken(self, chat_id: int, user: dict, listing_id: int):
+        if self.db.mark_listing_taken(listing_id, user["id"]):
+            self.send(chat_id,
+                      "✅ Отмечено «забрано» — объявление убрано из "
+                      "каталога и поиска рядом. Спасибо! 🎁",
+                      [self.back_row()], edit=False)
+        else:
+            self.send(chat_id, "Не удалось отметить: объявление не ваше "
+                      "или уже забрано.", [self.back_row()])
+
+    # ------------------------------------------------------------ escrow
+    def escrow_release_hours(self) -> float:
+        try:
+            return min(720.0, max(0.0, float(self.setting(
+                "escrow_release_hours", "24"))))
+        except ValueError:
+            return 24.0
+
+    def escrow_auto_confirm_hours(self) -> float:
+        try:
+            return min(2160.0, max(0.0, float(self.setting(
+                "escrow_auto_confirm_hours", "72"))))
+        except ValueError:
+            return 72.0
+
+    def deliver_secret(self, chat_id: int, listing: dict,
+                       deal: dict | None = None) -> bool:
+        """Secret delivery: photo first, then the hidden text (address,
+        lock code, instructions). Never logged, never in previews."""
+        secret = (listing.get("secret_text") or "").strip()
+        photo = (listing.get("secret_photo") or "").strip()
+        if not secret and not photo:
+            return False
+        if deal is not None:
+            if deal.get("secret_delivered"):
+                return False
+            self.db.escrow_transition(
+                deal["id"],
+                from_statuses=("held", "delivered", "confirmed",
+                               "disputed", "released", "split"),
+                to_status=deal["status"],
+                fields={"secret_delivered": 1})
+        self._nav.pop(chat_id, None)  # secret message must stay
+        if photo:
+            try:
+                self.send_photo_tracked(
+                    chat_id, photo,
+                    "🔐 <b>Секретная выдача</b> — фото от продавца",
+                    protected=True)
+            except TelegramError:
+                pass
+        if secret:
+            self.send(chat_id,
+                      "🔐 <b>Секретная выдача</b>\n"
+                      f"{esc(secret)}\n\n"
+                      "🤫 Не пересылайте адрес и код посторонним.",
+                      edit=False)
+        return True
+
+    def start_escrow_buy(self, chat_id: int, user: dict, listing_id: int):
+        listing = self.db.listing(listing_id)
+        if not self.listing_visible(listing) \
+                or listing["status"] != "approved" \
+                or not listing.get("is_escrow"):
+            return self.send(chat_id, "Сделка с гарантией недоступна.",
+                             [self.back_row()])
+        if listing["author_id"] == user["id"]:
+            return self.send(chat_id, "🙂 Это ваше собственное объявление.",
+                             [self.back_row()])
+        if self.rate_limited(user["telegram_id"], "buy", limit=10, window=300):
+            return self.send(chat_id, "⏳ Слишком много попыток. "
+                             "Подождите несколько минут.", [self.back_row()])
+        amount = int(listing["price_stars"])
+        if self.is_child:
+            commission, seller_amount = 0, amount
+        else:
+            commission, seller_amount = split_payment(
+                amount, self.commission_fixed(), self.commission_percent())
+        deal = self.db.create_escrow_deal(
+            listing=listing, buyer_id=user["id"], amount_stars=amount,
+            commission=commission, seller_amount=seller_amount)
+        payload = json.dumps({"kind": "escrow", "deal_id": deal["id"],
+                              "listing_id": listing_id})
+        self._nav.pop(chat_id, None)
+        try:
+            self.api.send_stars_invoice(
+                chat_id,
+                title=truncate(listing["title"], 32) or "Сделка с гарантией",
+                description=(f"🔒 Эскроу: {amount} ⭐ заморозятся на счёте "
+                             "площадки и уйдут продавцу после подтверждения."),
+                payload=payload, amount_stars=amount)
+        except TelegramError as exc:
+            self.send(chat_id, f"Не удалось создать счёт: {esc(exc)}",
+                      [self.back_row()])
+
+    def _escrow_payload(self, payload: dict) -> dict | None:
+        if payload.get("kind") != "escrow":
+            return None
+        try:
+            return self.db.escrow_deal(int(payload.get("deal_id", 0)))
+        except (TypeError, ValueError):
+            return None
+
+    def escrow_rows(self, deal: dict, user_id: int) -> list:
+        rows = []
+        if deal["seller_id"] == user_id and deal["status"] == "held":
+            rows.append([("🔑 Передал ключи/товар",
+                          f"escrow_delivered:{deal['id']}")])
+        if deal["buyer_id"] == user_id and deal["status"] in (
+                "held", "delivered"):
+            rows.append([("✅ Получил, всё ок",
+                          f"escrow_confirm:{deal['id']}")])
+        if deal["status"] in ("held", "delivered", "confirmed"):
+            rows.append([("⚠️ Проблема / спор",
+                          f"escrow_dispute:{deal['id']}")])
+        other_id = (deal["seller_id"] if deal["buyer_id"] == user_id
+                    else deal["buyer_id"])
+        rows.append([("⚠️ Пожаловаться",
+                      f"report:escrow:{deal['id']}:{other_id}")])
+        rows.append(self.back_row())
+        return rows
+
+    def handle_escrow_payment(self, chat_id: int, user: dict,
+                              payment: dict, payload: dict):
+        deal = self._escrow_payload(payload)
+        if not deal:
+            return self.send(chat_id, "Оплата получена, но сделка не "
+                             "найдена. Напишите в /paysupport.",
+                             [self.back_row()])
+        amount = int(payment.get("total_amount") or 0)
+        if deal["buyer_id"] != user["id"] or amount != deal["amount_stars"] \
+                or payment.get("currency") not in (None, "XTR"):
+            self.log(f"⚠️ Оплата эскроу №{deal['id']} не совпала — "
+                     "ручная проверка/возврат")
+            return self.send(chat_id, "Оплата получена, но данные не "
+                             "совпали. Напишите в /paysupport.",
+                             [self.back_row()])
+        charge_id = payment.get("telegram_payment_charge_id") \
+            or f"escrow:{deal['id']}"
+        deal, newly = self.db.mark_escrow_paid(deal["id"], charge_id)
+        if not newly:
+            return  # redelivered update
+        listing = self.db.listing(deal["listing_id"]) or {}
+        self.log(f"🔒 Эскроу №{deal['id']}: {amount} ⭐ на холде "
+                 f"(«{esc(deal['listing_title'])}»)")
+        try:
+            self.api.send_message(
+                deal["seller_telegram_id"],
+                f"🔒 <b>Оплачено, деньги на холде</b>\n"
+                f"«{esc(deal['listing_title'])}» — {amount} ⭐ заморожены "
+                f"на счёте площадки. Вам уйдёт "
+                f"{deal['seller_amount_stars']} ⭐ после подтверждения "
+                "покупателя (комиссия площадки "
+                f"{deal['commission_stars']} ⭐).\n"
+                "Передайте ключи/товар и нажмите кнопку ниже.",
+                inline_keyboard(self.escrow_rows(deal, deal["seller_id"])))
+        except TelegramError:
+            pass
+        self.send(
+            chat_id,
+            f"🔒 <b>Оплачено: {amount} ⭐ на холде площадки.</b>\n"
+            "Stars физически на балансе бота, холд — внутренний учёт: "
+            "продавец получит деньги только после вашего подтверждения "
+            "«Получил, всё ок»"
+            + (f" (+{self.escrow_release_hours():g} ч на проверку)"
+               if self.escrow_release_hours() else "")
+            + ". Если что-то не так — кнопка «⚠️ Проблема».",
+            self.escrow_rows(deal, user["id"]), edit=False)
+        if (listing.get("secret_release") or "on_payment") == "on_payment":
+            self.deliver_secret(chat_id, listing, deal)
+
+    def escrow_delivered(self, chat_id: int, user: dict, deal_id: int):
+        deal = self.db.escrow_deal(deal_id)
+        if not deal or deal["seller_id"] != user["id"]:
+            return self.send(chat_id, "Сделка не найдена.", [self.back_row()])
+        if not self.db.escrow_transition(
+                deal_id, from_statuses=("held",), to_status="delivered",
+                fields={"delivered_at": datetime.now(timezone.utc)
+                        .isoformat(timespec="seconds")}):
+            return self.send(chat_id, "Этап уже пройден или сделка в споре.",
+                             [self.back_row()])
+        deal = self.db.escrow_deal(deal_id)
+        try:
+            self.api.send_message(
+                deal["buyer_telegram_id"],
+                f"🔑 Продавец отметил передачу по сделке №{deal_id} "
+                f"(«{esc(deal['listing_title'])}»).\n"
+                "Проверьте всё и нажмите «✅ Получил, всё ок» — или "
+                "«⚠️ Проблема», если что-то не так.",
+                inline_keyboard(self.escrow_rows(deal, deal["buyer_id"])))
+        except TelegramError:
+            pass
+        self.send(chat_id, "🔑 Отмечено: передано. Ждём подтверждения "
+                  "покупателя.", self.escrow_rows(deal, user["id"]))
+
+    def escrow_confirm(self, chat_id: int, user: dict, deal_id: int):
+        deal = self.db.escrow_deal(deal_id)
+        if not deal or deal["buyer_id"] != user["id"]:
+            return self.send(chat_id, "Сделка не найдена.", [self.back_row()])
+        hours = self.escrow_release_hours()
+        now = datetime.now(timezone.utc)
+        release_at = (now + timedelta(hours=hours)).isoformat(
+            timespec="seconds")
+        if not self.db.escrow_transition(
+                deal_id, from_statuses=("held", "delivered"),
+                to_status="confirmed",
+                fields={"confirmed_at": now.isoformat(timespec="seconds"),
+                        "release_at": release_at}):
+            return self.send(chat_id, "Сделка уже подтверждена или в споре.",
+                             [self.back_row()])
+        deal = self.db.escrow_deal(deal_id)
+        listing = self.db.listing(deal["listing_id"]) or {}
+        if (listing.get("secret_release") or "on_payment") == "on_confirm":
+            self.deliver_secret(chat_id, listing, deal)
+        if hours <= 0:
+            return self.release_escrow_deal(deal, reason="подтверждение "
+                                            "покупателя")
+        self.send(chat_id,
+                  f"✅ Подтверждено. Деньги отпустим продавцу через "
+                  f"{hours:g} ч, если не будет спора (например, после "
+                  "уборки/проверки). Кнопка «⚠️ Проблема» ещё доступна.",
+                  self.escrow_rows(deal, user["id"]), edit=False)
+        try:
+            self.api.send_message(
+                deal["seller_telegram_id"],
+                f"✅ Покупатель подтвердил сделку №{deal_id}. "
+                f"{deal['seller_amount_stars']} ⭐ уйдут на ваш баланс "
+                f"через {hours:g} ч, если не будет спора.")
+        except TelegramError:
+            pass
+
+    def escrow_dispute(self, chat_id: int, user: dict, deal_id: int):
+        deal = self.db.escrow_deal(deal_id)
+        if not deal or user["id"] not in (deal["buyer_id"], deal["seller_id"]):
+            return self.send(chat_id, "Сделка не найдена.", [self.back_row()])
+        self.states[user["telegram_id"]] = {
+            "step": "escrow_dispute_text", "deal_id": deal_id}
+        self.send(chat_id,
+                  "⚠️ <b>Спор по сделке</b>\nДеньги останутся заморожены, "
+                  "админ решит: вернуть покупателю, отдать продавцу или "
+                  "разделить. Опишите проблему одним сообщением:")
+
+    def release_escrow_deal(self, deal: dict, reason: str = "") -> bool:
+        deal, done = self.db.release_escrow(deal["id"])
+        if not done:
+            return False
+        listing = self.db.listing(deal["listing_id"]) or {}
+        if (listing.get("secret_release") or "on_payment") == "on_confirm" \
+                and not deal.get("secret_delivered"):
+            self.deliver_secret(deal["buyer_telegram_id"], listing, deal)
+        for tg_id, text in (
+                (deal["seller_telegram_id"],
+                 f"🔓 <b>Эскроу №{deal['id']} освобождён</b> ({reason}).\n"
+                 f"+{deal['seller_amount_stars']} ⭐ на ваш внутренний "
+                 "баланс. Вывод — по обычным правилам площадки."),
+                (deal["buyer_telegram_id"],
+                 f"🔓 Сделка №{deal['id']} завершена ({reason}), деньги "
+                 "переданы продавцу. Спасибо!")):
+            try:
+                self.api.send_message(tg_id, text)
+            except TelegramError:
+                pass
+        self.log(f"🔓 Эскроу №{deal['id']} освобождён ({reason})")
+        return True
+
+    def sweep_escrow(self) -> int:
+        released = 0
+        for deal in self.db.due_escrow_releases(
+                auto_confirm_hours=self.escrow_auto_confirm_hours()):
+            reason = ("срок после подтверждения истёк"
+                      if deal["status"] == "confirmed"
+                      else "покупатель не подтвердил в срок — авто-освобождение")
+            if self.release_escrow_deal(deal, reason=reason):
+                released += 1
+        return released
 
     def start_buy(self, chat_id: int, user: dict, listing_id: int):
         listing = self.db.listing(listing_id)
         if not self.listing_visible(listing) or listing["status"] != "approved":
             return self.send(chat_id, "Карточка недоступна.", [self.back_row()])
+        if listing.get("is_free"):
+            return self.send(chat_id,
+                             "🎁 Это бесплатно — нажмите «Забрать» в карточке, "
+                             "оплата не нужна.", [self.back_row()])
+        if listing.get("is_escrow"):
+            return self.start_escrow_buy(chat_id, user, listing_id)
         if not is_digital_listing(listing):
             return self.send(chat_id,
                              "📦 Это физический товар/услуга: оплата криптой "
@@ -1152,6 +2476,10 @@ class Bot:
         listing = self.db.listing(listing_id)
         if not self.listing_visible(listing) or listing["status"] != "approved":
             return self.send(chat_id, "Карточка недоступна.", [self.back_row()])
+        if listing.get("is_free"):
+            return self.send(chat_id,
+                             "🎁 Это бесплатно — нажмите «Забрать» в карточке.",
+                             [self.back_row()])
         if is_digital_listing(listing):
             return self.send(chat_id,
                              "⭐ Цифровые карточки оплачиваются только "
@@ -1276,6 +2604,53 @@ class Bot:
             if record["listing_status"] != "pending":
                 return refuse("Объявление уже не на модерации.")
             return self.api.answer_pre_checkout(query["id"], ok=True)
+        if payload.get("kind") == "verification":
+            try:
+                request = self.db.verification_request(
+                    int(payload.get("request_id", 0)))
+            except (ValueError, TypeError):
+                request = None
+            payer_id = (query.get("from") or {}).get("id")
+            if not request or request["status"] != "pending_payment":
+                return refuse("Заявка на верификацию уже закрыта.")
+            if payer_id != request["user_telegram_id"]:
+                return refuse("Этот счёт выставлен другому пользователю.")
+            if query.get("currency") not in (None, "XTR") or \
+                    int(query.get("total_amount", 0)) != request["price_stars"]:
+                return refuse("Сумма счёта не совпадает.")
+            return self.api.answer_pre_checkout(query["id"], ok=True)
+        if payload.get("kind") == "promotion":
+            try:
+                listing = self.db.listing(int(payload.get("listing_id", 0)))
+                amount = int(payload.get("amount_stars", 0))
+            except (ValueError, TypeError):
+                listing, amount = None, 0
+            payer_id = (query.get("from") or {}).get("id")
+            if not listing or listing["status"] != "approved":
+                return refuse("Объявление недоступно для продвижения.")
+            author = self.db.one("SELECT telegram_id FROM users WHERE id = ?",
+                                 (listing["author_id"],))
+            if not author or payer_id != author["telegram_id"]:
+                return refuse("Продвигать может только владелец объявления.")
+            if query.get("currency") not in (None, "XTR") or \
+                    int(query.get("total_amount", 0)) != amount or amount <= 0:
+                return refuse("Сумма счёта не совпадает.")
+            return self.api.answer_pre_checkout(query["id"], ok=True)
+        if payload.get("kind") == "escrow":
+            deal = self._escrow_payload(payload)
+            payer_id = (query.get("from") or {}).get("id")
+            if not deal or deal["status"] != "pending_payment":
+                return refuse("Сделка с гарантией уже закрыта.")
+            if payer_id != deal["buyer_telegram_id"]:
+                return refuse("Этот счёт выставлен другому покупателю.")
+            if query.get("currency") not in (None, "XTR") or \
+                    int(query.get("total_amount", 0)) != deal["amount_stars"]:
+                return refuse("Сумма счёта не совпадает со сделкой.")
+            listing = self.db.listing(deal["listing_id"])
+            if not listing or listing["status"] != "approved" \
+                    or not self.listing_visible(listing):
+                return refuse("Карточка больше недоступна.")
+            return self.api.answer_pre_checkout(query["id"], ok=True)
         try:
             order = self.db.order(int(payload.get("order_id", 0)))
         except (ValueError, TypeError):
@@ -1304,8 +2679,17 @@ class Bot:
             payload = json.loads(payment.get("invoice_payload") or "{}")
         except (ValueError, TypeError):
             payload = {}
+        plugin_engine.on_payment(self.plugins, self, user, payment, payload)
         if payload.get("kind") == "expedited_moderation":
             return self.handle_expedited_payment(chat_id, user, payment, payload)
+        if payload.get("kind") == "verification":
+            return self.handle_verification_payment(
+                chat_id, user, payment, payload)
+        if payload.get("kind") == "promotion":
+            return self.handle_promotion_payment(
+                chat_id, user, payment, payload)
+        if payload.get("kind") == "escrow":
+            return self.handle_escrow_payment(chat_id, user, payment, payload)
         try:
             order = self.db.order(int(payload.get("order_id", 0)))
         except (ValueError, TypeError):
@@ -1399,7 +2783,9 @@ class Bot:
             f"🧭 <b>Координаты:</b> <code>{esc(listing['coordinates_text'])}</code>\n\n"
             f"{esc(listing['full_details'])}\n\n"
             f"🌿 {eco_note(listing['category_slug'])}",
+            edit=False,  # protected: cleanup never deletes coordinates
         )
+        self.deliver_secret(chat_id, listing)
         self.states[user["telegram_id"]] = {
             "step": "visit_date", "purchase_id": purchase_id,
             "listing_id": listing["id"], "category_slug": listing["category_slug"],
@@ -1421,6 +2807,19 @@ class Bot:
                 promo_engine.reconcile(self.db, self.config)
             except Exception as exc:
                 print(f"[bot] promo reconcile failed: {exc}")
+            try:
+                from .backup import auto_backup
+                auto_backup(self.db)
+            except Exception as exc:
+                print(f"[bot] auto backup failed: {exc}")
+            try:
+                plugin_engine.sweep(self.plugins, self)
+            except Exception as exc:
+                print(f"[bot] plugin sweep failed: {exc}")
+        try:
+            self.sweep_escrow()
+        except Exception as exc:
+            print(f"[bot] escrow sweep failed: {exc}")
         expired = self.db.expire_orders(shop_id=self.own_shop_id)
         for order in expired:
             text = (
@@ -1508,7 +2907,7 @@ class Bot:
             lines.append("\nСейчас активных акций нет — загляните позже.")
         for campaign in campaigns:
             lines.append(f"\n<b>{esc(campaign['title'])}</b>\n"
-                         f"{esc(truncate(campaign['description'], 80))}")
+                         f"{esc(truncate(campaign['description'], 48))}")
         link = self.referral_link(user)
         stats = promo_engine.referral_stats(self.db, user["id"])
         lines.append(
@@ -1539,14 +2938,16 @@ class Bot:
 
     def show_coupons(self, chat_id: int, user: dict):
         coupons = self.db.user_coupons(user["id"])
+        rows = [[("🤝 Предложить сотрудничество", "partnership")],
+                self.back_row()]
         if not coupons:
-            return self.send(chat_id, "У вас пока нет купонов. Активируйте промокод "
-                             "в меню.", [self.back_row()])
+            return self.send(chat_id, "🎟 <b>Купоны</b>\nУ вас пока нет "
+                             "купонов. Активируйте промокод в меню.", rows)
         lines = ["🎟 <b>Ваши купоны</b>"]
         for c in coupons:
             state = "использован" if c["used_at"] else "активен"
             lines.append(f"• {esc(c['code'])} — −{c['discount_percent']}% ({state})")
-        self.send(chat_id, "\n".join(lines), [self.back_row()])
+        self.send(chat_id, "\n".join(lines), rows)
 
     def show_balance_history(self, chat_id: int, user: dict):
         balance = self.db.balance(user["id"])
@@ -1554,7 +2955,7 @@ class Bot:
         lines = [f"📒 <b>История балансов</b>\nТекущий баланс: {balance} ⭐"]
         if not entries:
             lines.append("Операций пока нет. Продавайте свои места — кнопка "
-                         "«Добавить место».")
+                         "«Добавить товар или место».")
         for e in entries[:20]:
             sign = "+" if e["amount_stars"] > 0 else ""
             lines.append(f"• {e['created_at'][:10]} {sign}{e['amount_stars']} ⭐ "
@@ -1611,7 +3012,7 @@ class Bot:
                 f"{user.get('username') or 'my'} places market"
             )
             link = managed_bot_link(manager, suggested, "Мой маркетплейс мест")
-            rows.append([("✨➕ Создать персонального бота", link)])
+            rows.append([("✨ Создать персонального бота", link)])
             lines.append("\nНажмите кнопку, подтвердите создание в Telegram — "
                          "и бот появится в вашем списке здесь.")
             lines.append("💡 Если диалог создания не открывается в Telegram Web, "
@@ -1681,9 +3082,15 @@ class Bot:
               "outside": "👀 только снаружи"}
 
     def _add_steps(self, draft: dict) -> list:
-        return (self.ADD_STEPS_DIGITAL
-                if draft.get("product_type", "digital") == "digital"
-                else self.ADD_STEPS_PHYSICAL)
+        steps = list(self.ADD_STEPS_DIGITAL
+                     if draft.get("product_type", "digital") == "digital"
+                     else self.ADD_STEPS_PHYSICAL)
+        if draft.get("is_escrow") or draft.get("wants_secret"):
+            # Secret delivery steps only when relevant, so the plain
+            # add-place dialog stays short.
+            index = steps.index("visibility")
+            steps[index:index] = ["secret", "secret_photo", "secret_release"]
+        return steps
 
     def _add_nav_rows(self, draft: dict, step: str) -> list:
         steps = self._add_steps(draft)
@@ -1731,19 +3138,26 @@ class Bot:
         state["step"] = f"add_{step}"
         steps = self._add_steps(draft)
         pos = steps.index(step) + 1 if step in steps else 1
-        head = f"✨➕ <b>Новое место</b> · Шаг {pos} из {len(steps)}\n"
+        head = f"✨ <b>Новое объявление</b> · Шаг {pos} из {len(steps)}\n"
         if error:
             head += f"⚠️ {error}\n"
         nav = self._add_nav_rows(draft, step)
         if step == "type":
             rows = [
+                [("🛍 Я продаю физические товары", "quick:seller")],
+                [("🧭 Я автор мест — быстро", "quick:author")],
                 [("🧭 Цифровой товар (координаты/гайд)", "add_type:digital")],
+                [("🎁 Отдам бесплатно рядом", "add_type:free")],
+                [("🛍 Продать вещь рядом", "add_type:goods")],
                 [("📦 Физический товар", "add_type:physical")],
                 [("🧑‍🏫 Реальная услуга (экскурсия, фотосессия)", "add_type:service")],
+                [("🔒 С гарантией (эскроу): аренда, ключи, товар", "add_type:escrow")],
             ] + nav
             return self.send(
                 chat_id, head + "Что продаёте?\n"
-                "🧭 Место — оплата Stars. 📦 Товар/услуга — после модерации.", rows)
+                "🧭 Место — оплата Stars. 🎁 Бесплатно и 🛍 вещи рядом — "
+                "самовывоз, связь через бота. 📦 Товар/услуга — после "
+                "модерации.", rows)
         if step == "country":
             rows = []
             for c in self.db.countries():
@@ -1792,6 +3206,9 @@ class Bot:
                 chat_id, head + "Напишите название города или села одним "
                 "сообщением (например: <code>село Петровка</code>):", nav)
         if step == "category":
+            if (draft.get("nearby_goods") or draft.get("is_escrow")) \
+                    and draft.get("category_id"):
+                return self.ask_add_step(chat_id, user, "title")
             all_cats = self.db.categories(shop_id=self.own_shop_id)
             rows = []
             for cat, depth in flatten_categories(all_cats):
@@ -1820,16 +3237,22 @@ class Bot:
                 "https-ссылкой. Из фото уберите геометки!",
                 [[("⏭ Без фото", "add_skip")]] + nav)
         if step == "coordinates":
+            share = [[("📍 Поделиться локацией", "add_share_location")]]
             if draft.get("product_type") in ("physical", "service"):
                 return self.send(
-                    chat_id, head + "Детали для покупателя одним сообщением: "
-                    "передача товара, место и условия услуги (точный адрес — "
-                    "только если это безопасно):", nav)
+                    chat_id, head + "📍 Где самовывоз / услуга?\n"
+                    "Поделитесь локацией кнопкой — покупатели увидят только "
+                    "район и примерное расстояние, точный адрес не "
+                    "показываем. ⚠️ Не делитесь домашним адресом: лучше "
+                    "точка рядом или публичное место.\n"
+                    "Или напишите детали передачи одним сообщением.",
+                    share + [[("⏭ Без локации", "add_skip")]] + nav)
             return self.send(
                 chat_id, head + "🧭 Точные координаты (их увидит только "
                 "покупатель после оплаты и модератор при проверке):\n"
+                "• кнопкой «Поделиться локацией», если вы на месте;\n"
                 "• парой чисел: <code>50.4501, 30.5234</code>\n"
-                "• или ссылкой Google Maps на точку.", nav)
+                "• или ссылкой Google Maps на точку.", share + nav)
         if step == "best_time":
             return self.send(
                 chat_id, head + "🌅 Лучшее время: рассвет, закат, сезон, "
@@ -1847,8 +3270,19 @@ class Bot:
                 chat_id, head + "🚪 Статус доступа (честно! нельзя продавать "
                 "незаконное проникновение):", rows + nav)
         if step == "price":
+            if draft.get("is_free"):
+                draft["price_amount"] = "0"
+                draft["price_currency"] = "USD"
+                draft["price_stars"] = 0
+                return self.ask_add_step(chat_id, user, "visibility")
             country = self.db.one("SELECT * FROM countries WHERE id = ?",
                                   (draft.get("country_id") or 0,))
+            if draft.get("is_escrow"):
+                return self.send(
+                    chat_id, head + "🔒 Цена сделки с гарантией в Stars "
+                    "числом, например <code>5000</code>. Деньги заморозятся "
+                    "на счёте площадки и уйдут вам после подтверждения "
+                    "покупателя, комиссия площадки 15%:", nav)
             if draft.get("product_type") in ("physical", "service"):
                 return self.send(
                     chat_id, head + "Цена физического товара/услуги в обычной "
@@ -1860,6 +3294,30 @@ class Bot:
                 chat_id, head + f"Цена в Stars числом (минимум для страны: "
                 f"{minimum} ⭐). Комиссия площадки 15% — вам останется "
                 "85% цены:", nav)
+        if step == "secret":
+            return self.send(
+                chat_id, head + "🔐 <b>Секретная выдача</b> — скрытый текст "
+                "для покупателя: адрес, код замка, инструкции. В превью, "
+                "отзывах и канале не показывается.\n"
+                "Напишите одним сообщением или пропустите.",
+                [[("⏭ Без секретного текста", "add_skip")]] + nav)
+        if step == "secret_photo":
+            return self.send(
+                chat_id, head + "🖼 Секретное фото (например, дверь/замок): "
+                "пришлите картинкой или https-ссылкой. Покупатель увидит "
+                "фото, а за ним адрес и код.",
+                [[("⏭ Без секретного фото", "add_skip")]] + nav)
+        if step == "secret_release":
+            rows = [
+                [("🔓 Сразу после оплаты (на холд)",
+                  "add_secret_release:on_payment")],
+                [("✅ После подтверждения покупателя",
+                  "add_secret_release:on_confirm")],
+            ]
+            return self.send(
+                chat_id, head + "Когда открыть секрет покупателю?\n"
+                "Для ключей/кода обычно сразу после оплаты на холд.",
+                rows + nav)
         if step == "visibility":
             personal = self.personal_shop(user)
             if not personal and not self.is_child:
@@ -1868,15 +3326,18 @@ class Bot:
             rows = [[("🌍 Только главный маркетплейс", "add_visibility:main")],
                     [("🤖 Только мой персональный магазин",
                       "add_visibility:personal")],
-                    [("🌍🤖 И там, и там", "add_visibility:both")]]
+                    [("🌍 И там, и там", "add_visibility:both")]]
             return self.send(
                 chat_id, head + "Где публиковать? Можно не публиковать на "
                 "главном маркетплейсе, а только в своём персональном боте.",
                 rows + nav)
         if step == "preview":
+            rows = [[("✅ Отправить на модерацию", "add_confirm")]]
+            if not draft.get("secret_text") and not draft.get("secret_photo"):
+                rows.append([("🔐 Добавить секретную выдачу "
+                              "(адрес/код/фото)", "add_secret_start")])
             return self.send(chat_id, head + self._add_preview_text(draft),
-                             [[("✅ Отправить на модерацию", "add_confirm")]]
-                             + nav)
+                             rows + nav)
         return self.ask_add_step(chat_id, user, "type", error)
 
     def personal_shop(self, user: dict) -> dict | None:
@@ -1897,7 +3358,11 @@ class Bot:
         masked = (coords[:7] + "… (скрыты до покупки)"
                   if draft.get("product_type") == "digital" and coords
                   else truncate(coords, 120))
-        if draft.get("product_type") in ("physical", "service"):
+        if draft.get("is_free"):
+            price = "🎁 бесплатно"
+        elif draft.get("is_escrow"):
+            price = f"🔒 {draft.get('price_stars', '')} ⭐ с гарантией"
+        elif draft.get("product_type") in ("physical", "service"):
             price = (f"{draft.get('price_amount', '')} "
                      f"{draft.get('price_currency', 'USD')}")
         else:
@@ -1920,9 +3385,15 @@ class Bot:
         lines.append(f"🖼 Фото: {'есть' if draft.get('photos') else 'нет'}")
         lines.append(f"🧭 Координаты/детали: {esc(masked)}")
         lines.append(f"💰 Цена: {esc(price)}")
+        if draft.get("secret_text") or draft.get("secret_photo"):
+            when = ("сразу после оплаты" if draft.get("secret_release")
+                    != "on_confirm" else "после подтверждения")
+            lines.append(f"🔐 Секретная выдача: есть (текст"
+                         f"{'+фото' if draft.get('secret_photo') else ''}), "
+                         f"открывается {when}; в превью не показывается")
         vis = {"main": "🌍 главный маркетплейс",
                "personal": "🤖 только мой персональный магазин",
-               "both": "🌍🤖 главный + мой магазин"}.get(
+               "both": "🌍 главный + мой магазин"}.get(
                    draft.get("visibility") or "main")
         lines.append(f"👀 Витрина: {vis}")
         lines.append("\n⏳ Статус после отправки: на модерации, "
@@ -1956,12 +3427,28 @@ class Bot:
                          [self.back_row()])
 
     def add_listing_type(self, chat_id: int, user: dict, product_type: str):
-        if product_type not in ("digital", "physical", "service"):
+        if product_type not in ("digital", "physical", "service",
+                                "free", "goods", "escrow"):
             return self.ask_add_step(chat_id, user, "type",
                                      "Выберите тип товара кнопкой ниже.")
         state = self.states.setdefault(user["telegram_id"], {"draft": {}})
         draft = state.setdefault("draft", {})
-        draft["product_type"] = product_type
+        if product_type in ("free", "goods", "escrow"):
+            draft["product_type"] = "service" if product_type == "escrow" \
+                else "physical"
+            draft["is_free"] = 1 if product_type == "free" else 0
+            draft["is_escrow"] = 1 if product_type == "escrow" else 0
+            draft["nearby_goods"] = 1 if product_type != "escrow" else 0
+            slug = {"free": "free", "goods": "goods",
+                    "escrow": "rent"}[product_type]
+            category = self.db.one(
+                "SELECT * FROM categories WHERE slug = ? AND shop_id IS NULL",
+                (slug,))
+            if category:
+                draft["category_id"] = category["id"]
+        else:
+            draft["product_type"] = product_type
+            draft.setdefault("is_free", 0)
         # Prefilled from catalog screens: skip steps already chosen there.
         if draft.get("category_id") and draft.get("city_id"):
             return self.ask_add_step(chat_id, user, "title")
@@ -2021,11 +3508,14 @@ class Bot:
         return self.ask_add_step(chat_id, user, "title")
 
     def finish_add_listing(self, chat_id: int, user: dict, draft: dict):
-        required = ("country_id", "category_id", "title", "coordinates_text")
-        if draft.get("product_type") in ("physical", "service"):
-            required += ("price_amount",)
-        else:
+        required = ("country_id", "category_id", "title")
+        if draft.get("is_escrow"):
             required += ("price_stars",)
+        elif draft.get("product_type") in ("physical", "service"):
+            if not draft.get("is_free"):
+                required += ("price_amount",)
+        else:
+            required += ("coordinates_text", "price_stars")
         if any(not draft.get(k) for k in required):
             return self.ask_add_step(
                 chat_id, user, "preview",
@@ -2040,6 +3530,9 @@ class Bot:
             error = validate_price(draft["price_stars"],
                                    country["min_price_stars"])
             if error:
+                if draft.get("quick_kind"):
+                    return self.send(chat_id, f"⚠️ {esc(error)}",
+                                     [self.back_row()])
                 return self.ask_add_step(chat_id, user, "price", error)
         visibility = draft.get("visibility") or (
             "personal" if self.is_child else "main")
@@ -2061,9 +3554,15 @@ class Bot:
             city_id=draft.get("city_id"),
             locality_name=draft.get("locality_name", ""),
             category_id=draft["category_id"],
-            title=draft["title"], district=draft.get("district", ""),
+            title=draft["title"],
+            district=draft.get("district") or draft.get("locality_name", ""),
             description=draft.get("description", ""),
-            price_stars=draft.get("price_stars") or country["min_price_stars"],
+            price_stars=(0 if draft.get("is_free")
+                         else draft.get("price_stars")
+                         or country["min_price_stars"]),
+            is_free=1 if draft.get("is_free") else 0,
+            latitude=draft.get("latitude"),
+            longitude=draft.get("longitude"),
             coordinates_text=draft.get("coordinates_text", ""),
             full_details=draft.get("full_details", ""),
             best_time=draft.get("best_time", ""),
@@ -2073,12 +3572,36 @@ class Bot:
             product_type=draft.get("product_type", "digital"),
             price_amount=draft.get("price_amount", ""),
             price_currency=draft.get("price_currency", "USD"),
+            is_escrow=1 if draft.get("is_escrow") else 0,
+            secret_text=draft.get("secret_text", ""),
+            secret_photo=draft.get("secret_photo", ""),
+            secret_release=draft.get("secret_release") or "on_payment",
         )
         # Register the matching role automatically.
         self.db.set_user_role(
             user["id"],
             "author" if draft.get("product_type") == "digital" else "seller")
         self.states.pop(user["telegram_id"], None)
+        # Illegal goods: manual moderation + prioritised reports today;
+        # owner's AI moderation plugs in here later (default OFF).
+        ai = moderation_engine.moderation_ai_hook(
+            self, self.db.listing(listing_id) or {"id": listing_id})
+        if ai["decision"] == "block":
+            self.db.execute(
+                "UPDATE listings SET status = 'rejected' WHERE id = ?",
+                (listing_id,))
+            self.log(f"⛔ AI-модерация заблокировала объявление "
+                     f"№{listing_id}: {esc(ai['reason'])}")
+            return self.send(
+                chat_id,
+                "⛔ Объявление отклонено модерацией: "
+                f"{esc(ai['reason'] or 'нарушение правил')}. "
+                "Если это ошибка — напишите в поддержку.",
+                [self.back_row()], edit=False)
+        if ai["decision"] == "flag":
+            self.notify_owner(
+                f"🚩 AI-модерация отметила объявление №{listing_id}: "
+                f"{esc(ai['reason'])}")
         self.log(f"🆕 Новое объявление на модерации №{listing_id}: "
                  f"«{esc(draft['title'])}» ({draft.get('product_type', 'digital')})")
         if draft.get("product_type") in ("physical", "service"):
@@ -2104,6 +3627,9 @@ class Bot:
 
     # ------------------------------------------------------------ dialogs
     def handle_text(self, chat_id: int, user: dict, text: str):
+        if plugin_engine.handle_text(self.plugins, self, chat_id, user,
+                                     text):
+            return
         state = self.states.get(user["telegram_id"])
         if not state:
             if self.show_place_search(chat_id, text):
@@ -2111,6 +3637,218 @@ class Bot:
             return self.fallback(chat_id)
         step = state.get("step")
         draft = state.setdefault("draft", {})
+
+        if step in ("offer_amount", "offer_counter_amount",
+                    "saved_search_keyword"):
+            if text.strip().lower() in ("отмена", "cancel"):
+                self.states.pop(user["telegram_id"], None)
+                return self.send(chat_id, "Отменено.", [self.back_row()])
+            if step == "saved_search_keyword":
+                keyword = text.strip()[:80]
+                resolved = resolve_place(self.db, keyword)
+                city_id = (resolved[0]["city"]["id"]
+                           if resolved and resolved[0].get("city")
+                           else None)
+                self.db.add_saved_search(
+                    user["id"], city_id=city_id,
+                    keyword="" if city_id else keyword)
+                self.states.pop(user["telegram_id"], None)
+                return self.show_saved_searches(chat_id, user)
+            try:
+                amount = int(float(text.strip().replace("⭐", "")
+                                   .replace(",", ".")))
+            except ValueError:
+                return self.send(chat_id, "Цена — число в Stars.")
+            listing_id = state.get("listing_id")
+            offer_id = state.get("offer_id")
+            self.states.pop(user["telegram_id"], None)
+            if step == "offer_amount":
+                return self.finish_offer(chat_id, user, listing_id, amount)
+            offer = self.db.offer(offer_id or 0)
+            if not offer or offer["author_id"] != user["id"] or amount <= 0:
+                return self.send(chat_id, "Предложение не найдено.",
+                                 [self.back_row()])
+            decided = self.db.decide_offer(offer["id"], "counter",
+                                           counter_stars=amount)
+            # Counter stays actionable: reopen as pending with counter.
+            self.db.execute(
+                "UPDATE offers SET status = 'pending' WHERE id = ?",
+                (offer["id"],))
+            self.notify_user(
+                offer["buyer_telegram_id"],
+                f"↩️ <b>Контрпредложение</b>\n«"
+                f"{esc(truncate(offer['listing_title'], 60))}»: продавец "
+                f"предлагает {amount} ⭐ вместо ваших "
+                f"{offer['amount_stars']} ⭐.",
+                [[("✅ Принять контрцену",
+                   f"offer_accept_counter:{offer['id']}")],
+                 [("👀 Карточка", f"listing:{offer['listing_id']}")]])
+            return self.send(chat_id, "↩️ Контрпредложение отправлено.",
+                             [self.back_row()], edit=False)
+        if step in ("custom_social_name", "custom_social_url",
+                    "profile_emoji"):
+            if text.strip().lower() in ("отмена", "cancel"):
+                self.states.pop(user["telegram_id"], None)
+                return self.show_socials_editor(chat_id, user)
+            if step == "custom_social_name":
+                draft["name"] = text.strip()[:40]
+                state["step"] = "custom_social_url"
+                return self.send(chat_id, "🔗 Теперь ссылка https://…")
+            if step == "custom_social_url":
+                url = text.strip()
+                if not is_safe_https_url(url):
+                    return self.send(chat_id, "Нужна безопасная ссылка "
+                                     "https://… Попробуйте ещё раз.")
+                self.db.add_custom_social(user["id"],
+                                          draft.get("name") or "Ссылка",
+                                          url)
+                self.states.pop(user["telegram_id"], None)
+                return self.show_socials_editor(chat_id, user)
+            # profile_emoji text (custom emoji entity handled earlier)
+            emoji = text.strip()[:16]
+            self.db.execute(
+                "UPDATE users SET profile_emoji = ? WHERE id = ?",
+                (emoji, user["id"]))
+            self.states.pop(user["telegram_id"], None)
+            return self.show_socials_editor(chat_id, user)
+        if step and step.startswith("quick_"):
+            if text.strip().lower() in ("отмена", "cancel"):
+                self.states.pop(user["telegram_id"], None)
+                return self.send(chat_id, "❌ Быстрое добавление отменено.",
+                                 [self.back_row()])
+            if step == "quick_title":
+                draft["title"] = redact_coordinates(text.strip()[:120])
+                if not draft["title"]:
+                    return self.send(chat_id, "Название пустое — напишите "
+                                     "ещё раз.")
+                return self.quick_ask(chat_id, user, "quick_photo")
+            if step == "quick_where":
+                resolved = resolve_place(self.db, text.strip())
+                first = resolved[0] if resolved else None
+                if first and first.get("city"):
+                    draft["city_id"] = first["city"]["id"]
+                    draft["country_id"] = first["city"]["country_id"]
+                    draft["locality_name"] = first["city"]["name"]
+                else:
+                    draft["locality_name"] = text.strip()[:80]
+                return self.quick_ask(chat_id, user, "quick_price")
+            if step == "quick_price":
+                cleaned = text.strip().replace("⭐", "").strip()
+                try:
+                    price = int(float(cleaned.replace(",", ".")))
+                except ValueError:
+                    return self.send(chat_id, "Цена — число в Stars, "
+                                     "например 500, или 0 = бесплатно.")
+                if price < 0:
+                    return self.send(chat_id, "Цена не может быть "
+                                     "отрицательной.")
+                draft["price_stars"] = price
+                draft["is_free"] = 1 if price == 0 else 0
+                return self.quick_ask(chat_id, user, "quick_delivery")
+            if step == "quick_secret":
+                if draft.get("delivery") == "secret_photo":
+                    return self.send(chat_id, "Пришлите скрытое фото "
+                                     "картинкой, а не текстом.")
+                draft["secret_text"] = text.strip()[:2000]
+                draft["secret_release"] = "on_payment"
+                return self.quick_preview(chat_id, user)
+            return self.quick_preview(chat_id, user)
+        if step == "report_text":
+            if text.strip().lower() in ("отмена", "cancel"):
+                self.states.pop(user["telegram_id"], None)
+                return self.send(chat_id, "Жалоба отменена.",
+                                 [self.back_row()])
+            return self.finish_report(chat_id, user, text)
+        if step in ("verification_about", "verification_socials",
+                    "verification_docs"):
+            if text.strip().lower() in ("отмена", "cancel"):
+                self.states.pop(user["telegram_id"], None)
+                return self.show_verification(chat_id, user)
+            field = {"verification_about": "about",
+                     "verification_socials": "socials",
+                     "verification_docs": "docs_links"}[step]
+            draft[field] = redact_coordinates(text.strip()[:2000])
+            if step == "verification_about":
+                state["step"] = "verification_socials"
+                return self.send(
+                    chat_id, "2/3 Ваши соцсети ссылками одним сообщением "
+                    "(или «нет»).")
+            if step == "verification_socials":
+                state["step"] = "verification_docs"
+                return self.send(
+                    chat_id, "3/3 Ссылки/описание документов одним "
+                    "сообщением. Паспорта и сканы НЕ присылайте — только "
+                    "ссылки и описание (или «нет»).")
+            return self.finish_verification(chat_id, user)
+        if step == "relay_text":
+            conversation_id = state.get("conversation_id", 0)
+            self.states.pop(user["telegram_id"], None)
+            if text.strip().lower() in ("отмена", "cancel"):
+                return self.show_messages(chat_id, user)
+            return self.send_relay(chat_id, user, conversation_id, text)
+        if step == "escrow_dispute_text":
+            deal = self.db.escrow_deal(state.get("deal_id") or 0)
+            self.states.pop(user["telegram_id"], None)
+            if not deal or user["id"] not in (deal["buyer_id"],
+                                              deal["seller_id"]):
+                return self.send(chat_id, "Сделка не найдена.",
+                                 [self.back_row()])
+            reason = redact_coordinates(text.strip()[:1000])
+            if not self.db.escrow_transition(
+                    deal["id"],
+                    from_statuses=("held", "delivered", "confirmed"),
+                    to_status="disputed",
+                    fields={"dispute_by_id": user["id"],
+                            "dispute_reason": reason}):
+                return self.send(chat_id, "Сделка уже завершена или в споре.",
+                                 [self.back_row()])
+            alert = (f"⚠️ <b>Спор по эскроу №{deal['id']}</b>\n"
+                     f"«{esc(deal['listing_title'])}» — "
+                     f"{deal['amount_stars']} ⭐ заморожены.\n"
+                     f"Причина: {esc(reason)}\n"
+                     "Решение — в админке, раздел «Эскроу».")
+            if self.config.owner_telegram_id:
+                try:
+                    self.api.send_message(self.config.owner_telegram_id, alert)
+                except TelegramError:
+                    pass
+            self.log(alert)
+            other_tg = (deal["seller_telegram_id"]
+                        if user["id"] == deal["buyer_id"]
+                        else deal["buyer_telegram_id"])
+            try:
+                self.api.send_message(
+                    other_tg,
+                    f"⚠️ По сделке №{deal['id']} открыт спор, деньги "
+                    "заморожены до решения админа.")
+            except TelegramError:
+                pass
+            return self.send(chat_id,
+                             "⚠️ Спор открыт, деньги заморожены. Админ "
+                             "решит: вернуть, отдать продавцу или разделить.",
+                             [self.back_row()], edit=False)
+
+        if step == "claim_reply":
+            claim = self.db.free_claim(state.get("claim_id") or 0)
+            self.states.pop(user["telegram_id"], None)
+            if not claim or claim["seller_id"] != user["id"]:
+                return self.send(chat_id, "Заявка не найдена.",
+                                 [self.back_row()])
+            if text.strip().lower() in ("отмена", "cancel"):
+                return self.show_menu(chat_id)
+            try:
+                self.api.send_message(
+                    claim["claimer_telegram_id"],
+                    f"🎁 <b>Ответ продавца</b> по «{esc(claim['listing_title'])}»:\n"
+                    f"{esc(redact_coordinates(text.strip()[:1000]))}\n\n"
+                    "Связь через бота, личные контакты не показываем.")
+            except TelegramError:
+                return self.send(chat_id, "Не удалось отправить ответ.",
+                                 [self.back_row()])
+            return self.send(chat_id, "💬 Ответ отправлен через бота.",
+                             [[("✅ Отметить «забрано»",
+                                f"claim_taken:{claim['listing_id']}")],
+                              self.back_row()], edit=False)
 
         if step == "support_text":
             self.states.pop(user["telegram_id"], None)
@@ -2164,7 +3902,6 @@ class Bot:
             self.log(f"🤝 Новое предложение сотрудничества №{proposal_id} "
                      f"от пользователя {user['telegram_id']} "
                      "(текст — в админке)")
-            self.send_sticker(chat_id, "partner")
             return self.send(
                 chat_id,
                 f"🤝 <b>Спасибо! Предложение №{proposal_id} получено.</b>\n"
@@ -2274,10 +4011,13 @@ class Bot:
             rating = state["rating"]
             self.states.pop(user["telegram_id"], None)
             if purchase and purchase["buyer_id"] == user["id"]:
-                self.db.add_review(
-                    purchase, rating,
-                    "" if text.strip() == "-"
-                    else redact_coordinates(text.strip()[:500]))
+                review = "" if text.strip() == "-" else \
+                    redact_coordinates(text.strip()[:500])
+                listing = self.db.listing(purchase["listing_id"]) or {}
+                secret = (listing.get("secret_text") or "").strip()
+                if secret:
+                    review = review.replace(secret, "[секрет скрыт]")
+                self.db.add_review(purchase, rating, review)
             return self.send(chat_id, "⭐ Спасибо за отзыв!", [self.back_row()])
 
         # add-listing dialog: errors re-ask the same step, never menu dump
@@ -2363,7 +4103,17 @@ class Bot:
                         return self.ask_add_step(
                             chat_id, user, "coordinates",
                             "Напишите детали передачи/условия услуги.")
-                    draft["coordinates_text"] = value[:500]
+                    coords = parse_coordinates(value)
+                    if coords:
+                        # Pickup point is fuzzed to ~1 km grid: buyers
+                        # see district + approximate distance only.
+                        draft["latitude"] = round(coords[0], 2)
+                        draft["longitude"] = round(coords[1], 2)
+                        draft["coordinates_text"] = (
+                            f"{draft['latitude']:.2f}, "
+                            f"{draft['longitude']:.2f} (примерно)")
+                    else:
+                        draft["coordinates_text"] = value[:500]
                 else:
                     coords = parse_coordinates(value)
                     if not coords:
@@ -2372,13 +4122,42 @@ class Bot:
                             "Не распознал координаты. Пример: "
                             "50.4501, 30.5234 или ссылка Google Maps "
                             "на точку (короткие goo.gl не подойдут).")
+                    draft["latitude"], draft["longitude"] = coords
                     draft["coordinates_text"] = f"{coords[0]:.6f}, {coords[1]:.6f}"
                 return self._add_next(chat_id, user, "coordinates")
             if current == "best_time":
                 draft["best_time"] = "" if value == "-" else value[:200]
                 return self._add_next(chat_id, user, "best_time")
+            if current == "secret":
+                draft["secret_text"] = "" if value == "-" else value[:2000]
+                return self._add_next(chat_id, user, "secret")
+            if current == "secret_photo":
+                if value == "-":
+                    draft["secret_photo"] = ""
+                elif is_safe_https_url(value):
+                    draft["secret_photo"] = value[:2048]
+                else:
+                    return self.ask_add_step(
+                        chat_id, user, "secret_photo",
+                        "Нужна https-ссылка, само фото картинкой или "
+                        "кнопка «Без секретного фото».")
+                return self._add_next(chat_id, user, "secret_photo")
+            if current == "secret_release":
+                return self.ask_add_step(
+                    chat_id, user, "secret_release",
+                    "На этом шаге нужно нажать кнопку ниже 👇")
             if current == "price":
-                if draft.get("product_type") in ("physical", "service"):
+                if draft.get("is_escrow"):
+                    try:
+                        price = int(value.replace("⭐", "").strip())
+                        if not (1 <= price <= 1_000_000):
+                            raise ValueError
+                    except ValueError:
+                        return self.ask_add_step(
+                            chat_id, user, "price",
+                            "Цена эскроу — число Stars, например 5000.")
+                    draft["price_stars"] = price
+                elif draft.get("product_type") in ("physical", "service"):
                     parts = value.replace(",", ".").split()
                     try:
                         amount = float(parts[0])
@@ -2425,6 +4204,56 @@ class Bot:
                 [("Пропустить отзыв", "menu")]]
         self.send(chat_id, "⭐ Оцените точность координат и актуальность места:", rows)
 
+    def handle_location(self, chat_id: int, user: dict, location: dict):
+        """Shared location: nearby search (never persisted) or auto-fill
+        of the add-listing coordinates step."""
+        try:
+            lat = float(location.get("latitude"))
+            lng = float(location.get("longitude"))
+        except (TypeError, ValueError):
+            return self.fallback(chat_id)
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (not lat and not lng):
+            return self.send(chat_id, "📍 Локация не распозналась, "
+                             "попробуйте ещё раз.", [self.back_row()])
+        if plugin_engine.handle_location(self.plugins, self, chat_id,
+                                         user, location):
+            return
+        state = self.states.get(user["telegram_id"]) or {}
+        if state.get("step") == "quick_where":
+            draft = state.setdefault("draft", {})
+            if draft.get("quick_kind") == "seller":
+                draft["latitude"] = round(lat, 2)
+                draft["longitude"] = round(lng, 2)
+            else:
+                draft["latitude"], draft["longitude"] = lat, lng
+                draft["coordinates_text"] = f"{lat:.6f}, {lng:.6f}"
+            draft.setdefault("locality_name", "рядом с продавцом")
+            self.send_remove_keyboard(
+                chat_id, "📍 Локация принята: покупатели увидят только "
+                "район и примерное расстояние.")
+            return self.quick_ask(chat_id, user, "quick_price")
+        if state.get("step") == "add_coordinates":
+            draft = state.setdefault("draft", {})
+            if draft.get("product_type") in ("physical", "service"):
+                # Fuzz pickup point to ~1 km; exact home address is
+                # neither stored nor shown.
+                draft["latitude"] = round(lat, 2)
+                draft["longitude"] = round(lng, 2)
+                draft["coordinates_text"] = (
+                    f"{draft['latitude']:.2f}, {draft['longitude']:.2f} "
+                    "(примерно, район самовывоза)")
+            else:
+                draft["latitude"], draft["longitude"] = lat, lng
+                draft["coordinates_text"] = f"{lat:.6f}, {lng:.6f}"
+            self.send_remove_keyboard(
+                chat_id, "📍 Локация принята и подставлена в объявление.")
+            return self._add_next(chat_id, user, "coordinates")
+        radius = state.get("radius_km") if state.get("step") == \
+            "nearby_location" else 5
+        self.states.pop(user["telegram_id"], None)
+        self.send_remove_keyboard(chat_id, "📍 Ищу рядом…")
+        return self.show_nearby_results(chat_id, lat, lng, int(radius or 5))
+
     # ------------------------------------------------------------ updates
     def handle_message(self, message: dict):
         chat = message.get("chat") or {}
@@ -2458,6 +4287,8 @@ class Bot:
         if "successful_payment" in message:
             return self.handle_successful_payment(
                 chat_id, user, message["successful_payment"])
+        if message.get("location"):
+            return self.handle_location(chat_id, user, message["location"])
         if message.get("photo"):
             # Media lives in Telegram: store only the file_id, not the file.
             state = self.states.get(user["telegram_id"]) or {}
@@ -2465,18 +4296,58 @@ class Bot:
                 file_id = message["photo"][-1]["file_id"]
                 state.setdefault("draft", {})["photos"] = [file_id]
                 return self._add_next(chat_id, user, "photo")
+            if state.get("step") == "add_secret_photo":
+                file_id = message["photo"][-1]["file_id"]
+                state.setdefault("draft", {})["secret_photo"] = file_id
+                return self._add_next(chat_id, user, "secret_photo")
+            if state.get("step") == "quick_photo":
+                file_id = message["photo"][-1]["file_id"]
+                state.setdefault("draft", {})["photos"] = [file_id]
+                return self.quick_ask(chat_id, user, "quick_where")
+            if state.get("step") == "quick_secret":
+                file_id = message["photo"][-1]["file_id"]
+                draft = state.setdefault("draft", {})
+                draft["secret_photo"] = file_id
+                draft["secret_release"] = "on_payment"
+                return self.quick_preview(chat_id, user)
             if str(state.get("step") or "").startswith("add_"):
                 return self.ask_add_step(
                     chat_id, user,
                     str(state["step"]).removeprefix("add_"),
                     "Фото нужно будет на шаге фото-превью; сейчас другой шаг.")
             return self.fallback(chat_id)
+        state = self.states.get(user["telegram_id"]) or {}
+        if state.get("step") == "profile_emoji":
+            sticker = message.get("sticker") or {}
+            if sticker.get("file_id"):
+                self.db.execute(
+                    "UPDATE users SET profile_sticker_id = ? WHERE id = ?",
+                    (sticker["file_id"], user["id"]))
+                self.states.pop(user["telegram_id"], None)
+                return self.show_socials_editor(chat_id, user)
+            for entity in message.get("entities") or []:
+                if entity.get("type") == "custom_emoji" and \
+                        entity.get("custom_emoji_id"):
+                    raw = message.get("text") or ""
+                    offset = int(entity.get("offset") or 0)
+                    length = int(entity.get("length") or 0)
+                    # Telegram offsets are UTF-16 code units; approximate
+                    # with the visible emoji text for display fallback.
+                    emoji_text = raw[offset:offset + length] or "🎨"
+                    self.db.execute(
+                        "UPDATE users SET profile_emoji = ?, "
+                        "custom_emoji_id = ? WHERE id = ?",
+                        (emoji_text[:16], entity["custom_emoji_id"],
+                         user["id"]))
+                    self.states.pop(user["telegram_id"], None)
+                    return self.show_socials_editor(chat_id, user)
         text = (message.get("text") or "").strip()[:4000]
         command = text.split()[0].split("@")[0] if text.startswith("/") else ""
         if command in ("/start", "/menu"):
             self.states.pop(user["telegram_id"], None)
+            self.cleanup_bot_messages(chat_id)
+            self._nav.pop(chat_id, None)
             self.maybe_create_sticker_pack(user["telegram_id"])
-            self.send_sticker(chat_id, "welcome")
             greeting = self.setting(
                 "greeting",
                 "👋 Красивые места от авторов. 👀 Превью бесплатно, "
@@ -2485,7 +4356,7 @@ class Bot:
             logo = self.setting("logo_url")
             if logo:
                 try:
-                    self.api.send_photo(
+                    self.send_photo_tracked(
                         chat_id, logo,
                         f"🏪 <b>{esc(self.marketplace_name())}</b>\n{esc(greeting)}")
                 except TelegramError:
@@ -2521,6 +4392,11 @@ class Bot:
         self.remember_lang(chat_id, user)
         if message.get("message_id"):
             self._nav[chat_id] = message["message_id"]
+            self._track_message(chat_id, message["message_id"])
+            # Navigation tap: clear older bot screens above, keep the
+            # tapped message (it gets edited) and protected messages.
+            self.cleanup_bot_messages(
+                chat_id, keep_message_id=message["message_id"])
         try:
             self.api.answer_callback(callback["id"])
         except (TelegramError, KeyError):
@@ -2537,6 +4413,11 @@ class Bot:
             except (IndexError, ValueError):
                 return default
 
+        if action == "plugin":
+            if plugin_engine.handle_callback(self.plugins, self, chat_id,
+                                             user, data):
+                return
+            return self.fallback(chat_id)
         if action == "menu":
             return self.show_menu(chat_id)
         if action == "more":
@@ -2554,6 +4435,42 @@ class Bot:
                                (num(3),)) if num(3) else None
             return self.open_place(chat_id, {"country": country,
                                              "region": region, "city": city})
+        if action == "nearby":
+            return self.show_nearby(chat_id)
+        if action == "nearby_radius":
+            return self.ask_nearby_location(chat_id, user, num(1, 5))
+        if action == "free_list":
+            return self.show_free_list(chat_id)
+        if action == "add_free":
+            return self.add_listing_start(
+                chat_id, user, prefill={"product_type": "free"})
+        if action == "claim":
+            return self.claim_free(chat_id, user, num(1))
+        if action == "claim_taken":
+            return self.mark_taken(chat_id, user, num(1))
+        if action == "claim_reply":
+            claim = self.db.free_claim(num(1))
+            if not claim or claim["seller_id"] != user["id"]:
+                return self.send(chat_id, "Заявка не найдена.",
+                                 [self.back_row()])
+            self.states[user["telegram_id"]] = {
+                "step": "claim_reply", "claim_id": claim["id"]}
+            return self.send(
+                chat_id,
+                "💬 Напишите ответ желающему забрать одним сообщением. "
+                "Он придёт от бота, ваш контакт не покажется. "
+                "⚠️ Точный домашний адрес лучше не отправлять.")
+        if action == "add_share_location":
+            state = self.states.get(user["telegram_id"]) or {}
+            if state.get("step") != "add_coordinates":
+                return self.ask_add_step(chat_id, user, "coordinates",
+                                         "Сначала дойдите до шага локации.")
+            return self.send_location_request(
+                chat_id,
+                "📍 Нажмите кнопку ниже, чтобы поделиться локацией.\n"
+                "Для самовывоза сохраним только примерный район (~1 км), "
+                "для платного места — точные координаты только для "
+                "покупателя.")
         if action == "other_countries":
             return self.show_other_countries(chat_id)
         if action == "country":
@@ -2570,6 +4487,14 @@ class Bot:
             return self.show_author_listings(chat_id, num(1), page=num(2))
         if action == "buy":
             return self.start_buy(chat_id, user, num(1))
+        if action == "escrow_buy":
+            return self.start_escrow_buy(chat_id, user, num(1))
+        if action == "escrow_delivered":
+            return self.escrow_delivered(chat_id, user, num(1))
+        if action == "escrow_confirm":
+            return self.escrow_confirm(chat_id, user, num(1))
+        if action == "escrow_dispute":
+            return self.escrow_dispute(chat_id, user, num(1))
         if action == "cryptobuy":
             return self.crypto_buy(chat_id, user, num(1),
                                    parts[2] if len(parts) > 2 else "USDT")
@@ -2581,11 +4506,186 @@ class Bot:
             return self.show_topup(chat_id)
         if action == "withdraw":
             return self.show_withdraw(chat_id, user)
+        if action == "favorites":
+            return self.show_favorites(chat_id, user)
+        if action == "favorite" and len(parts) > 1:
+            added = self.db.toggle_favorite(user["id"], int(parts[1]))
+            return self.send(
+                chat_id,
+                "❤️ Добавлено в избранное. Сообщим о снижении цены."
+                if added else "🤍 Убрано из избранного.",
+                [[("❤️ Избранное", "favorites")], self.back_row()],
+                edit=False)
+        if action == "saved_searches":
+            return self.show_saved_searches(chat_id, user)
+        if action == "saved_search_add":
+            self.states[user["telegram_id"]] = {
+                "step": "saved_search_keyword", "draft": {}}
+            return self.send(chat_id, "🔔 Ключевое слово одним сообщением "
+                             "(например «велосипед» или «Днепр»). "
+                             "«отмена» — назад.")
+        if action == "saved_search_delete" and len(parts) > 1:
+            self.db.delete_saved_search(int(parts[1]), user["id"])
+            return self.show_saved_searches(chat_id, user)
+        if action == "subscribe_author" and len(parts) > 1:
+            author_id = int(parts[1])
+            if author_id == user["id"]:
+                return self.send(chat_id, "🙂 Это вы сами.",
+                                 [self.back_row()])
+            subscribed = self.db.toggle_subscription(user["id"], author_id)
+            return self.send(
+                chat_id,
+                "👤 Подписка оформлена: новые объявления автора придут "
+                "уведомлением." if subscribed else "Подписка отменена.",
+                [self.back_row()], edit=False)
+        if action == "offer" and len(parts) > 1:
+            return self.start_offer(chat_id, user, int(parts[1]))
+        if action == "offer_accept" and len(parts) > 1:
+            return self.accept_offer(chat_id, user, int(parts[1]))
+        if action == "offer_accept_counter" and len(parts) > 1:
+            return self.accept_offer(chat_id, user, int(parts[1]),
+                                     counter=True)
+        if action == "offer_reject" and len(parts) > 1:
+            offer = self.db.offer(int(parts[1]))
+            if offer and offer["author_id"] == user["id"] and \
+                    self.db.decide_offer(offer["id"], "rejected"):
+                self.notify_user(
+                    offer["buyer_telegram_id"],
+                    f"💬 Продавец отклонил предложение "
+                    f"{offer['amount_stars']} ⭐ по «"
+                    f"{esc(truncate(offer['listing_title'], 60))}».")
+                return self.send(chat_id, "❌ Предложение отклонено.",
+                                 [self.back_row()], edit=False)
+            return self.send(chat_id, "Предложение уже закрыто.",
+                             [self.back_row()])
+        if action == "offer_counter" and len(parts) > 1:
+            offer = self.db.offer(int(parts[1]))
+            if not offer or offer["author_id"] != user["id"]:
+                return self.send(chat_id, "Предложение не найдено.",
+                                 [self.back_row()])
+            self.states[user["telegram_id"]] = {
+                "step": "offer_counter_amount", "offer_id": offer["id"]}
+            return self.send(chat_id, "↩️ Ваша контрцена в Stars числом?")
+        if action == "hold" and len(parts) > 1:
+            listing = self.db.listing(int(parts[1]))
+            if not listing or listing["author_id"] == user["id"]:
+                return self.send(chat_id, "Резерв недоступен.",
+                                 [self.back_row()])
+            hold = self.db.create_hold(listing["id"], user["id"], 48)
+            if not hold:
+                return self.send(chat_id, "⏳ Вещь уже в резерве у "
+                                 "другого покупателя (до 48ч).",
+                                 [self.back_row()])
+            seller = self.db.one(
+                "SELECT telegram_id FROM users WHERE id = ?",
+                (listing["author_id"],))
+            if seller:
+                self.notify_user(
+                    seller["telegram_id"],
+                    f"⏳ «{esc(truncate(listing['title'], 60))}» "
+                    "зарезервировали на 48 часов для самовывоза. "
+                    "Связь — через бота.",
+                    [[("✉️ Написать покупателю",
+                       f"write_author:{user['id']}:{listing['id']}")]])
+            return self.send(chat_id, "⏳ Зарезервировано за вами на "
+                             "48 часов. Договоритесь о самовывозе через "
+                             "бота.", [self.back_row()], edit=False)
+        if action == "notify_toggle":
+            fresh = self.db.one("SELECT notify_enabled FROM users "
+                                "WHERE id = ?", (user["id"],)) or {}
+            enabled = 0 if fresh.get("notify_enabled", 1) else 1
+            self.db.execute(
+                "UPDATE users SET notify_enabled = ? WHERE id = ?",
+                (enabled, user["id"]))
+            return self.send(chat_id, "🔔 Уведомления включены."
+                             if enabled else "🔕 Уведомления выключены.",
+                             [[("👤 Профиль", "profile")],
+                              self.back_row()])
+        if action == "custom_social_add":
+            self.states[user["telegram_id"]] = {
+                "step": "custom_social_name", "draft": {}}
+            return self.send(chat_id, "🔗 Название соцсети одним "
+                             "сообщением (например «Мой блог»). "
+                             "«отмена» — назад.")
+        if action == "custom_social_delete" and len(parts) > 1:
+            self.db.delete_custom_social(int(parts[1]), user["id"])
+            return self.show_socials_editor(chat_id, user)
+        if action == "profile_emoji":
+            self.states[user["telegram_id"]] = {
+                "step": "profile_emoji", "draft": {}}
+            return self.send(
+                chat_id,
+                "🎨 Пришлите свой эмодзи одним сообщением, свой стикер "
+                "или custom emoji (если у вас Premium — сохраним его "
+                "entity и покажем в профиле; без Premium обычный "
+                "эмодзи/стикер). «отмена» — назад.")
+        if action == "quick" and len(parts) > 1:
+            return self.start_quick(chat_id, user, parts[1])
+        if action == "quick_skip":
+            state = self.states.get(user["telegram_id"]) or {}
+            step = state.get("step")
+            if step == "quick_photo":
+                return self.quick_ask(chat_id, user, "quick_where")
+            if step == "quick_where":
+                return self.quick_ask(chat_id, user, "quick_price")
+            return self.fallback(chat_id)
+        if action == "quick_cancel":
+            self.states.pop(user["telegram_id"], None)
+            return self.send(chat_id, "❌ Быстрое добавление отменено.",
+                             [self.back_row()])
+        if action == "quick_delivery" and len(parts) > 1:
+            state = self.states.get(user["telegram_id"]) or {}
+            draft = state.setdefault("draft", {})
+            draft["delivery"] = parts[1]
+            if parts[1] in ("secret_text", "secret_photo"):
+                return self.quick_ask(chat_id, user, "quick_secret")
+            return self.quick_preview(chat_id, user)
+        if action == "quick_publish":
+            return self.quick_publish(chat_id, user)
+        if action == "top":
+            return self.show_top(chat_id, user)
+        if action == "promote_start":
+            return self.show_promote(chat_id, user)
+        if action == "promote" and len(parts) > 1:
+            return self.start_promotion(chat_id, user, int(parts[1]))
+        if action == "verification":
+            return self.show_verification(chat_id, user)
+        if action == "verification_start":
+            return self.start_verification(chat_id, user)
+        if action == "report" and len(parts) > 3:
+            return self.start_report(chat_id, user, parts[1],
+                                     int(parts[2]), int(parts[3]))
+        if action == "report_cat" and len(parts) > 4:
+            return self.ask_report_text(chat_id, user, parts[1],
+                                        int(parts[2]), int(parts[3]),
+                                        parts[4])
+        if action == "messages":
+            return self.show_messages(chat_id, user)
+        if action == "write_author" and len(parts) > 2:
+            return self.start_relay(chat_id, user, int(parts[1]),
+                                    int(parts[2]))
+        if action == "thread" and len(parts) > 1:
+            return self.show_thread(chat_id, user, int(parts[1]))
+        if action == "relay_reply" and len(parts) > 1:
+            conv = self.db.conversation(int(parts[1]))
+            if conv and user["id"] in (conv["user_a_id"],
+                                        conv["user_b_id"]):
+                self.states[user["telegram_id"]] = {
+                    "step": "relay_text", "conversation_id": conv["id"]}
+                return self.send(chat_id, "✉️ Напишите ответ одним "
+                                 "сообщением. «отмена» — назад.")
+            return
+        if action == "relay_block" and len(parts) > 1:
+            self.db.block_user(user["id"], int(parts[1]))
+            return self.send(chat_id, "⛔ Собеседник заблокирован: "
+                             "сообщения больше не будут приходить.",
+                             [[("💬 Сообщения", "messages")],
+                              self.back_row()])
         if action == "profile":
             return self.show_profile(chat_id, user)
         if action == "lang":
             lang = parts[1] if len(parts) > 1 else "ru"
-            if lang in ("ru", "en"):
+            if lang in ("ru", "en", "uk", "sk"):
                 self.db.execute("UPDATE users SET language = ? WHERE id = ?",
                                 (lang, user["id"]))
                 self._lang[chat_id] = lang
@@ -2719,6 +4819,18 @@ class Bot:
             self.states.setdefault(user["telegram_id"], {"draft": {}})[
                 "draft"]["access_status"] = self.ACCESS[key]
             return self._add_next(chat_id, user, "access")
+        if action == "add_secret_start":
+            state = self.states.setdefault(user["telegram_id"], {"draft": {}})
+            state.setdefault("draft", {})["wants_secret"] = 1
+            return self.ask_add_step(chat_id, user, "secret")
+        if action == "add_secret_release":
+            value = parts[1] if len(parts) > 1 else "on_payment"
+            if value not in ("on_payment", "on_confirm"):
+                return self.ask_add_step(chat_id, user, "secret_release",
+                                         "Выберите кнопкой ниже.")
+            self.states.setdefault(user["telegram_id"], {"draft": {}})[
+                "draft"]["secret_release"] = value
+            return self._add_next(chat_id, user, "secret_release")
         if action == "add_visibility":
             vis = parts[1] if len(parts) > 1 else "main"
             if vis not in ("main", "personal", "both"):
@@ -2735,6 +4847,15 @@ class Bot:
                 draft["photos"] = []
             elif current == "best_time":
                 draft["best_time"] = ""
+            elif current == "coordinates" and draft.get(
+                    "product_type") in ("physical", "service"):
+                draft["coordinates_text"] = ""
+                draft.pop("latitude", None)
+                draft.pop("longitude", None)
+            elif current == "secret":
+                draft["secret_text"] = ""
+            elif current == "secret_photo":
+                draft["secret_photo"] = ""
             else:
                 return self.ask_add_step(chat_id, user, current or "type",
                                          "Этот шаг пропустить нельзя.")
@@ -2809,7 +4930,7 @@ class Bot:
             self.send(owner_tg["id"],
                       f"🤖 Ваш персональный бот @{esc(bot_info.get('username', ''))} "
                       f"{state}. Добавляйте места прямо в нём кнопкой "
-                      "«Добавить место».",
+                      "«Добавить товар или место».",
                       [self.back_row()])
 
     def recover_child_tokens(self) -> int:
