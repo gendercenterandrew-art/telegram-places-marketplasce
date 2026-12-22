@@ -1,0 +1,107 @@
+<style>
+body{margin:0;background:#160b12;color:#fff;font-family:system-ui,sans-serif;user-select:none}
+#w{max-width:430px;margin:auto;padding:6px}
+canvas{width:100%;display:block;border-radius:10px;background:#201018;touch-action:none}
+#h{display:flex;justify-content:space-between;font-weight:700;padding:5px 2px;font-size:14px}
+#c{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:6px}
+button{font-size:24px;padding:13px 0;border:0;border-radius:12px;background:#5b2333;color:#fff;touch-action:none}
+button:active{background:#a8324a}
+#f{background:#b91c1c;font-size:20px;font-weight:800}
+</style>
+<div id=w>
+<div id=h><span>🔥 HELL MAZE</span><span id=s></span></div>
+<canvas id=g width=384 height=240></canvas>
+<div id=c>
+<button data-k=l>◀</button><button data-k=u>▲</button><button data-k=d>▼</button><button data-k=r>▶</button><button id=f>🔫 ОГОНЬ</button>
+</div>
+<div style="text-align:center;opacity:.75;font-size:12px;padding:5px">Держи кнопки движения · целься поворотом · не дай демонам подойти</div>
+</div>
+<script>
+var c=document.getElementById('g'),x=c.getContext('2d'),W=384,H=240;
+var M=[
+'1111111111111111','1000000000200001','1011101110201101','1000100000000101',
+'1010101111100101','1010001000000001','1001101011110101','1000001000000101',
+'1110101010110101','1000100000100001','1000111110101111','1000000010000001',
+'1011111010111101','1000000010000101','1000000000000001','1111111111111111'];
+var P,E,K={},hp,am,wv,sc,cd,fl,dead,t0=0;
+function wall(a,b){return a<0||b<0||a>15||b>15||M[b|0][a|0]!='0'}
+function free(a,b){return !wall(a-.22,b-.22)&&!wall(a+.22,b-.22)&&!wall(a-.22,b+.22)&&!wall(a+.22,b+.22)}
+function spawn(){E=[];for(var i=0;i<3+wv*2;i++){var a,b;do{a=1+Math.random()*14;b=1+Math.random()*14}while(!free(a,b)||Math.hypot(a-P.x,b-P.y)<5);
+E.push({x:a,y:b,h:30+wv*12,at:0,ph:Math.random()*9})}}
+function reset(){P={x:1.5,y:1.5,a:.4};hp=100;am=60;wv=1;sc=0;cd=0;fl=0;dead=0;spawn()}
+reset();
+function los(a,b){var d=Math.hypot(a.x-P.x,a.y-P.y),n=d*8|0;for(var i=1;i<n;i++)if(wall(P.x+(a.x-P.x)*i/n,P.y+(a.y-P.y)*i/n))return 0;return 1}
+function shoot(){if(dead){reset();return}if(cd>0||am<=0)return;am--;cd=.28;fl=.08;
+try{TelegramWidget.HapticFeedback.impactOccurred('medium')}catch(e){}
+var best=null,bd=9;E.forEach(function(e){var d=Math.hypot(e.x-P.x,e.y-P.y),da=Math.atan2(e.y-P.y,e.x-P.x)-P.a;
+while(da>3.14)da-=6.28;while(da<-3.14)da+=6.28;
+if(Math.abs(da)<.14&&d<bd&&los(e)){best=e;bd=d}});
+if(best){best.h-=34;best.x+=Math.cos(P.a)*.12;best.y+=Math.sin(P.a)*.12;
+if(best.h<=0){E.splice(E.indexOf(best),1);sc+=100;am+=6;
+if(!E.length){wv++;hp=Math.min(100,hp+25);am+=30;spawn()}}}}
+document.querySelectorAll('button').forEach(function(b){var k=b.dataset.k;
+if(!k){b.addEventListener('pointerdown',function(e){e.preventDefault();shoot()});return}
+function on(e){e.preventDefault();K[k]=1}function off(){K[k]=0}
+b.addEventListener('pointerdown',on);b.addEventListener('pointerup',off);
+b.addEventListener('pointerleave',off);b.addEventListener('pointercancel',off)});
+function ray(a){var dx=Math.cos(a),dy=Math.sin(a),mx=P.x|0,my=P.y|0;
+var sx=dx<0?-1:1,sy=dy<0?-1:1,tx=Math.abs(1/(dx||1e-9)),ty=Math.abs(1/(dy||1e-9));
+var vx=(dx<0?P.x-mx:mx+1-P.x)*tx,vy=(dy<0?P.y-my:my+1-P.y)*ty,side=0;
+for(var i=0;i<32;i++){if(vx<vy){vx+=tx;mx+=sx;side=0}else{vy+=ty;my+=sy;side=1}
+if(mx<0||my<0||mx>15||my>15||M[my][mx]!='0')break}
+var d=side?vy-ty:vx-tx,hit=side?P.x+d*dx:P.y+d*dy;
+return{d:Math.max(d,.05),t:(M[my]&&M[my][mx])||'1',s:side,f:hit-(hit|0)}}
+var COL={1:['#8a4b3a','#5f3128'],2:['#7a5c2e','#54401f'],3:['#5d4a7a','#403356'],4:['#38655a','#27473f']};
+function draw(t){var dt=Math.min(.05,(t-t0)/1000||0);t0=t;
+if(!dead){if(K.l)P.a-=2.4*dt;if(K.r)P.a+=2.4*dt;
+var mv=(K.u?1:0)-(K.d?1:0),sp=3.1*dt,nx=P.x+Math.cos(P.a)*mv*sp,ny=P.y+Math.sin(P.a)*mv*sp;
+if(free(nx,P.y))P.x=nx;if(free(P.x,ny))P.y=ny;cd-=dt;fl-=dt;
+E.forEach(function(e){var d=Math.hypot(P.x-e.x,P.y-e.y);e.at-=dt;
+if(d>.75&&d<8&&los(e)){var vx=(P.x-e.x)/d*1.15*dt,vy=(P.y-e.y)/d*1.15*dt;
+if(free(e.x+vx,e.y))e.x+=vx;if(free(e.x,e.y+vy))e.y+=vy}
+else if(d<=.85&&e.at<=0){e.at=.8;hp-=9;if(hp<=0){hp=0;dead=1}}})}
+x.fillStyle='#2a1220';x.fillRect(0,0,W,120);x.fillStyle='#17100d';x.fillRect(0,120,W,120);
+x.fillStyle='#4a1f2b';for(var i=0;i<24;i++)x.fillRect((i*67)%W,18+(i*29)%70,3,3);
+var z=[];
+for(var i=0;i<96;i++){var a=P.a-.55+1.1*i/95,r=ray(a),d=r.d*Math.cos(a-P.a),h=Math.min(300,190/d),y=120-h/2;
+z[i]=d;x.fillStyle=COL[r.t][r.s];x.fillRect(i*4,y,4.2,h);
+x.fillStyle='rgba(0,0,0,.28)';
+for(var j=1;j<5;j++)x.fillRect(i*4,y+h*j/5,4.2,Math.max(1,h/90));
+if(r.f<.06||r.f>.94)x.fillRect(i*4,y,1,h);
+x.fillStyle='rgba(255,180,90,'+Math.max(0,.16-d*.018)+')';x.fillRect(i*4,y,4.2,h)}
+E.slice().sort(function(a,b){return Math.hypot(b.x-P.x,b.y-P.y)-Math.hypot(a.x-P.x,a.y-P.y)})
+.forEach(function(e){var dx=e.x-P.x,dy=e.y-P.y,d=Math.hypot(dx,dy),da=Math.atan2(dy,dx)-P.a;
+while(da>3.14)da-=6.28;while(da<-3.14)da+=6.28;if(Math.abs(da)>1||d<.3)return;
+var sx=W/2+Math.tan(da)/(Math.tan(.55))*W/2,s=Math.min(230,170/d),bob=Math.sin(t/180+e.ph)*s*.03;
+var ci=Math.max(0,Math.min(95,sx/4|0));if(z[ci]<d-.25)return;
+var y=120+s/2+bob;x.fillStyle='rgba(0,0,0,.4)';x.beginPath();x.ellipse(sx,y,s*.34,s*.08,0,0,7);x.fill();
+x.fillStyle='#7f1d2d';x.beginPath();x.ellipse(sx,y-s*.42,s*.3,s*.42,0,0,7);x.fill();
+x.fillStyle='#b8323f';x.beginPath();x.ellipse(sx,y-s*.78,s*.24,s*.24,0,0,7);x.fill();
+x.fillStyle='#e8d8b0';
+x.beginPath();x.moveTo(sx-s*.2,y-s*.95);x.lineTo(sx-s*.42,y-s*1.18);x.lineTo(sx-s*.05,y-s*1.02);x.fill();
+x.beginPath();x.moveTo(sx+s*.2,y-s*.95);x.lineTo(sx+s*.42,y-s*1.18);x.lineTo(sx+s*.05,y-s*1.02);x.fill();
+x.fillStyle='#ffd23f';x.beginPath();x.arc(sx-s*.09,y-s*.8,s*.045,0,7);x.arc(sx+s*.09,y-s*.8,s*.045,0,7);x.fill();
+x.fillStyle='#fff';for(var j=-2;j<3;j++){x.beginPath();x.moveTo(sx+j*s*.07,y-s*.62);x.lineTo(sx+j*s*.07+s*.025,y-s*.52);x.lineTo(sx+j*s*.07+s*.05,y-s*.62);x.fill()}
+x.fillStyle='#111';x.fillRect(sx-s*.3,y-s*1.3,s*.6,5);x.fillStyle='#ef4444';
+x.fillRect(sx-s*.3,y-s*1.3,s*.6*Math.max(0,e.h/(30+wv*12)),5)});
+// weapon
+var kick=fl>0?10:0;x.fillStyle='#26262b';
+x.beginPath();x.moveTo(150,240);x.lineTo(178,178+kick);x.lineTo(190,168+kick);x.lineTo(196,240);x.fill();
+x.beginPath();x.moveTo(234,240);x.lineTo(206,178+kick);x.lineTo(194,168+kick);x.lineTo(188,240);x.fill();
+x.fillStyle='#3f3f46';x.fillRect(184,132+kick,16,52);x.fillStyle='#18181b';x.fillRect(189,122+kick,6,16);
+if(fl>0){x.fillStyle='#fbbf24';x.beginPath();x.moveTo(192,88);x.lineTo(204,122);x.lineTo(220,112);x.lineTo(202,132);x.lineTo(192,150);x.lineTo(182,132);x.lineTo(164,112);x.lineTo(180,122);x.fill()}
+x.strokeStyle='#fff';x.beginPath();x.moveTo(184,120);x.lineTo(200,120);x.moveTo(192,112);x.lineTo(192,128);x.stroke();
+// minimap
+x.fillStyle='rgba(0,0,0,.55)';x.fillRect(6,6,66,66);
+for(var my=0;my<16;my++)for(var mx=0;mx<16;mx++)if(M[my][mx]!='0'){x.fillStyle='#9a6a55';x.fillRect(7+mx*4,7+my*4,3.6,3.6)}
+x.fillStyle='#ef4444';E.forEach(function(e){x.fillRect(6+e.x*4,6+e.y*4,3,3)});
+x.fillStyle='#4ade80';x.beginPath();x.arc(7+P.x*4,7+P.y*4,3,0,7);x.fill();
+x.strokeStyle='#4ade80';x.beginPath();x.moveTo(7+P.x*4,7+P.y*4);x.lineTo(7+(P.x+Math.cos(P.a))*4,7+(P.y+Math.sin(P.a))*4);x.stroke();
+document.getElementById('s').textContent='❤️'+hp+' 🔫'+am+' 🌊'+wv+' ⭐'+sc;
+if(dead){x.fillStyle='rgba(80,0,0,.72)';x.fillRect(0,0,W,H);x.fillStyle='#fff';x.textAlign='center';
+x.font='bold 34px system-ui';x.fillText('ТЫ ПОГИБ',192,108);x.font='16px system-ui';
+x.fillText('Счёт '+sc+' · волна '+wv,192,136);x.fillText('Нажми ОГОНЬ — ещё раз',192,162)}
+requestAnimationFrame(draw)}
+requestAnimationFrame(draw);
+try{TelegramWidget.ready()}catch(e){}
+</script>

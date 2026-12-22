@@ -133,6 +133,16 @@ class TelegramAPI:
             disable_web_page_preview=True,
         )
 
+    def send_widget(self, chat_id: int, html: str, caption: str = ""):
+        """Bot API 10.4 sendWidget: interactive HTML widget in a message.
+
+        html: one self-contained document, <=32768 bytes and <=4096
+        bytes after zlib level 9. Production: private chats only.
+        """
+        return self.call(
+            "sendWidget", chat_id=chat_id, html=html,
+            caption=caption[:1024] or None, width=0, height=0)
+
     def send_photo(self, chat_id: int, photo: str, caption: str = "",
                    reply_markup: dict | None = None):
         return self.call(
@@ -270,10 +280,22 @@ class TelegramAPI:
         )
 
     def create_sticker_set(self, user_id: int, name: str, title: str,
-                           stickers: list[dict]):
+                           stickers: list[dict],
+                           sticker_type: str = "regular"):
         return self.call("createNewStickerSet", user_id=user_id, name=name,
                          title=title, stickers=stickers,
-                         sticker_type="regular")
+                         sticker_type=sticker_type)
+
+    def set_message_reaction(self, chat_id: int, message_id: int,
+                             emoji: str = "",
+                             custom_emoji_id: str = ""):
+        """Bot API setMessageReaction with a standard or custom emoji."""
+        reaction = ({"type": "custom_emoji",
+                     "custom_emoji_id": custom_emoji_id}
+                    if custom_emoji_id else
+                    {"type": "emoji", "emoji": emoji})
+        return self.call("setMessageReaction", chat_id=chat_id,
+                         message_id=message_id, reaction=[reaction])
 
     def get_sticker_set(self, name: str):
         return self.call("getStickerSet", name=name)

@@ -52,6 +52,8 @@ from .payments import (PaymentProviderDisabled, PaymentRequest,
                        is_digital_listing, provider_for)
 from .setup_wizard import current_template, feature_enabled, sells_physical
 from .templates import BUSINESS_TEMPLATES
+from .emoji_reactions import ensure_custom_emoji_pack, react_to_event
+from . import doom_widget
 from .stickers import ensure_sticker_pack
 from .telegram_api import TelegramAPI, TelegramError, inline_keyboard
 
@@ -462,6 +464,7 @@ class Bot:
             first.append(("⭐ Отзывы", "reviews"))
         rows = ([first] if first else []) + [
             [("📜 Правила", "terms"), ("💳 Оплата и возвраты", "paysupport")],
+            [("🔥 Hell Maze — шутер-виджет", "doom")],
         ]
         if not self.is_child:
             if feature_enabled(self.db, "partnership"):
@@ -489,6 +492,31 @@ class Bot:
         self.set_context(chat_id, "more")
         self.send(chat_id, "ℹ️ <b>Ещё</b>\nСкидки, отзывы, правила и всё "
                   "остальное:", self.more_rows())
+
+    def send_doom_widget(self, chat_id: int):
+        """Hell Maze raycaster as a Bot API 10.4 HTML widget.
+
+        Private chats only in production; on refusal (rollout limits,
+        old client) fall back to an honest text explanation.
+        """
+        self.set_context(chat_id, "doom")
+        try:
+            result = self.api.send_widget(
+                chat_id, doom_widget.widget_html(), doom_widget.CAPTION)
+            if isinstance(result, dict) and result.get("message_id"):
+                self._track_message(chat_id, result["message_id"],
+                                    protected=True)
+            return result
+        except TelegramError as exc:
+            return self.send(
+                chat_id,
+                "🔥 <b>Hell Maze</b>\n"
+                "Telegram пока не принял HTML-виджет с игрой "
+                f"(<code>{esc(str(exc)[:180])}</code>).\n"
+                "Виджеты Bot API 10.4 в production работают только в "
+                "приватном чате с ботом и раскатываются постепенно — "
+                "попробуйте позже или обновите Telegram. Команда: /doom",
+                [self.back_row()], edit=False)
 
     def expedited_price(self) -> int:
         try:
@@ -735,6 +763,11 @@ class Bot:
         except TelegramError:
             pass
 
+    def react(self, chat_id: int, event: str):
+        """Emoji reaction on the user's last message, key events only."""
+        message_id = getattr(self, "_last_user_message", {}).get(chat_id)
+        react_to_event(self.api, self.db, chat_id, message_id, event)
+
     def maybe_create_sticker_pack(self, tg_user_id: int):
         """Create the pack when the configured owner first talks to the bot
         (sticker sets need an owner user_id). No-op for everyone else."""
@@ -742,7 +775,8 @@ class Bot:
             return
         if tg_user_id != self.config.owner_telegram_id:
             return
-        if self.setting("sticker_welcome_id"):
+        if (self.setting("sticker_welcome_id")
+                and self.setting("custom_emoji_heart_id")):
             return
         username = self.config.manager_bot_username
         if not username:
@@ -752,6 +786,7 @@ class Bot:
             except TelegramError:
                 return
         ensure_sticker_pack(self.api, self.db, tg_user_id, username)
+        ensure_custom_emoji_pack(self.api, self.db, tg_user_id, username)
 
     def show_menu(self, chat_id: int, text: str | None = None):
         self.set_context(chat_id, "menu")
@@ -2775,6 +2810,7 @@ class Bot:
                  f"(заказ №{order['id']})")
         self._nav.pop(chat_id, None)  # coordinates message must stay
         self.send_sticker(chat_id, "purchase")
+        self.react(chat_id, "purchase")
         self.send(
             chat_id,
             f"🎉 <b>Готово! Координаты открыты</b> ⭐\n"
@@ -3623,6 +3659,7 @@ class Bot:
             rows.append([(f"🚨 Ускорить модерацию · {self.expedited_price()} ⭐",
                           f"expedite:{listing_id}")])
         rows.append(self.back_row())
+        self.react(chat_id, "new_place")
         self.send(chat_id, text, rows, edit=False)
 
     # ------------------------------------------------------------ dialogs
@@ -4018,6 +4055,7 @@ class Bot:
                 if secret:
                     review = review.replace(secret, "[секрет скрыт]")
                 self.db.add_review(purchase, rating, review)
+                self.react(chat_id, "review")
             return self.send(chat_id, "⭐ Спасибо за отзыв!", [self.back_row()])
 
         # add-listing dialog: errors re-ask the same step, never menu dump
@@ -4264,6 +4302,10 @@ class Bot:
         if chat.get("type") not in (None, "private"):
             return  # marketplace dialogs are private-only
         text_peek = (message.get("text") or "").strip()
+        if message.get("message_id"):
+            if not hasattr(self, "_last_user_message"):
+                self._last_user_message = {}
+            self._last_user_message[chat_id] = message["message_id"]
         user, user_is_new = self.db.upsert_user_with_created(
             (sender or {"id": chat_id})["id"],
             (sender or {}).get("username", ""),
@@ -4371,6 +4413,8 @@ class Bot:
                 ttl=self.ttl()), [self.back_row()])
         if command == "/paysupport":
             return self.show_paysupport(chat_id, user)
+        if command == "/doom":
+            return self.send_doom_widget(chat_id)
         if command == "/add":
             return self.add_listing_start(chat_id, user)
         if text.startswith("/") or not text:
@@ -4424,6 +4468,8 @@ class Bot:
             return self.show_more(chat_id)
         if action == "paysupport":
             return self.show_paysupport(chat_id, user)
+        if action == "doom":
+            return self.send_doom_widget(chat_id)
         if action == "place_pick":
             country = self.db.one("SELECT * FROM countries WHERE id = ?",
                                   (num(1),))
